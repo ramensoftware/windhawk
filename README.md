@@ -22,9 +22,13 @@ The Windhawk source code can be found in the `src` folder, which contains the fo
 
 * `windhawk`: The code of the main `windhawk.exe` executable and the 32-bit and 64-bit `windhawk.dll` engine libraries.
 
-* `vscode-windhawk`: The code of the VSCode extension that is responsible for UI operations such as installing mods and listing installed mods.
+* `windhawk-core`: A Rust workspace with the core logic shared by all front-ends, such as installing, compiling and listing mods, built as `windhawk-core.dll`. It also contains the native management UI (`windhawk-ui.exe`, a Tauri app), the command line tool (`windhawk-cli.exe`), and the Node-API bridge that the VSCode extension uses to load the core.
 
-* `vscode-windhawk-ui`: The UI part of the VSCode extension.
+* `windhawk-frontend`: The React UI, displayed both by the native management UI and by the VSCode extension.
+
+* `windhawk-vscode`: The code of the VSCode extension that hosts the UI and the mod editor inside VSCode.
+
+* `windhawk-webview-ipc-contract`: The definition of the messages exchanged between the UI and its host (the native management UI or the VSCode extension).
 
 A simple way to get started is by extracting the portable version of Windhawk with the official installer, building the part of Windhawk that you want to modify, and then replacing the corresponding files in the portable version with the newly built files.
 
