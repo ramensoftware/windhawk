@@ -61,9 +61,14 @@ const lightHighlightStyle = HighlightStyle.define([
 export const sourceCodeTheme = EditorView.theme({
   '&': {
     color: 'var(--whui-editor-fg)',
+    fontSize: '13px',
+  },
+  // The frame's surface on the editor alone: CodeMirror gives the element it
+  // draws the panels in the theme too, and that element can be larger than
+  // its panels.
+  '&.cm-editor': {
     backgroundColor: 'var(--whui-background-color)',
     borderRadius: 'var(--whui-radius)',
-    fontSize: '13px',
   },
   '&.cm-focused': {
     outline: 'none',
@@ -89,6 +94,20 @@ export const sourceCodeTheme = EditorView.theme({
   '.cm-panels': {
     color: 'inherit',
     backgroundColor: 'var(--source-surface, var(--whui-card-background-color))',
+  },
+  // The surface again, a little past the panels' sides, so what is under a
+  // stuck bar does not show through an edge that falls inside a pixel.
+  '.cm-panels::before': {
+    content: '""',
+    position: 'absolute',
+    inset: '0 -2px',
+    zIndex: -1,
+    backgroundColor: 'inherit',
+  },
+  // Without CodeMirror's line under it in the light theme: the host edges the
+  // bar only while the code scrolls under it.
+  '.cm-panels-top': {
+    borderBottom: 'none',
   },
   // A row of controls 24px high, wrapping as the view narrows. The right end
   // holds the close button, and --source-search-inset more is left for whatever

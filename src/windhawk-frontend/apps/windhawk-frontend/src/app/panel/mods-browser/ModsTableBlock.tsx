@@ -2,7 +2,7 @@ import EllipsisText from '@app/components/EllipsisText';
 import { DropdownModal } from '@app/components/InputWithContextMenu';
 import { editMod, forkMod } from '@app/webviewIPC';
 import { type ModConfig, type ModMetadata } from '@app/webviewIPCMessages';
-import { faCaretDown } from '@fortawesome/free-solid-svg-icons';
+import { faEllipsis } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import {
   App,
@@ -19,7 +19,7 @@ import {
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import styled, { css } from 'styled-components';
-import LocalModIcon from '../shared/LocalModIcon';
+import { ExternalModIcon, LocalModIcon } from '../shared/ModKindIcon';
 import NukedReason from '../shared/NukedReason';
 import ModSelectBox, {
   modSelectBoxReach,
@@ -93,25 +93,25 @@ const rowsWithTheBoxOut = `
   [data-selection-active] & .ant-table-tbody > tr
 `;
 
-// antd's per-cell border-right (the column separators) is dropped in production
-// by a cssnano :is()-folding bug (https://github.com/cssnano/cssnano/issues/1786,
-// fixed in cssnano 8.0.1; this build ships 7.1.x); redeclaring via
-// styled-components bypasses the minifier. The right edge sits on the container
-// rather than on the last cell, whose border Chromium drops under
-// table-layout: fixed; clearing that cell's border keeps the edge a single line
-// where antd's rule does survive the minifier.
+// antd's per-cell border-inline-end (the column separators) is dropped in
+// production by a cssnano :is()-folding bug
+// (https://github.com/cssnano/cssnano/issues/1786, fixed in cssnano 8.0.1; this
+// build ships 7.1.x); redeclaring via styled-components bypasses the minifier.
+// The end edge sits on the container rather than on the last cell, whose border
+// Chromium drops under table-layout: fixed; clearing that cell's border keeps the
+// edge a single line where antd's rule does survive the minifier.
 // --whui-border matches antd's table border color per theme.
 const ModsTable = styled(Table)`
   .ant-table.ant-table-bordered .ant-table-cell:not(:last-child) {
-    border-right: 1px solid var(--whui-border);
+    border-inline-end: 1px solid var(--whui-border);
   }
 
   .ant-table.ant-table-bordered .ant-table-cell:last-child {
-    border-right: 0;
+    border-inline-end: 0;
   }
 
   .ant-table.ant-table-bordered > .ant-table-container {
-    border-right: 1px solid var(--whui-border);
+    border-inline-end: 1px solid var(--whui-border);
   }
 
   // Which edge the name cell's line runs off, which the fade below has to sit
@@ -179,6 +179,11 @@ const ModLocalIcon = styled(LocalModIcon)`
   height: 20px;
 `;
 
+const ModExternalIcon = styled(ExternalModIcon)`
+  width: 20px;
+  height: 20px;
+`;
+
 // The mod a row is drawn from, for the parts of it no column of the row states:
 // whether an update is on offer is `updateAvailable` below, reached by the
 // screen that holds the mod.
@@ -196,6 +201,7 @@ export type ModTableRow = {
   author?: string;
   version?: string;
   isLocal: boolean;
+  isExternal: boolean;
   updateAvailable: boolean;
   // Whether the mod does not run, which a nuked one does not whatever its switch
   // says.
@@ -377,7 +383,7 @@ export function ModsTableBlock({ rows, sort, onSortChange, actions }: Props) {
               trigger={['click']}
             >
               <TableActionsButton>
-                <FontAwesomeIcon icon={faCaretDown} />
+                <FontAwesomeIcon icon={faEllipsis} />
               </TableActionsButton>
             </DropdownModal>
           );
@@ -438,6 +444,11 @@ export function ModsTableBlock({ rows, sort, onSortChange, actions }: Props) {
               {record.isLocal && (
                 <Tooltip title={t('mod.editedLocally')} placement="bottom">
                   <ModLocalIcon aria-label={t('mod.editedLocally')} />
+                </Tooltip>
+              )}
+              {record.isExternal && (
+                <Tooltip title={t('mod.external')} placement="bottom">
+                  <ModExternalIcon aria-label={t('mod.external')} />
                 </Tooltip>
               )}
             </ModNameCellItems>

@@ -26,7 +26,10 @@ use windhawk_core_protocol::{
     UpdateModConfigParams, VoteModReviewParams, WireError,
 };
 
-use crate::commands::{app_language, app_settings, check_for_updates, dialog_error, language};
+use crate::commands::{
+    app_language, app_settings, bare_mod_id, check_for_updates, dialog_error, is_external_mod_id,
+    language, same_family,
+};
 use crate::file_dialog::{DialogOutcome, PickTarget};
 use crate::fonts;
 use crate::ipc::bridge::BridgeCtx;
@@ -479,10 +482,17 @@ fn invoke_votes<P: Serialize>(
 /// installedModDetails: { metadata, config, latestVersion, userRating } }` (the
 /// pre-parsed metadata + the installed config, over the profile-held fields the
 /// follow-up read names), or `null` on failure.
-/// `compileLocally` is the app's `alwaysCompileModsLocally`; the install is always
-/// tracked in the profile. When
+/// `compileLocally` is the app's `alwaysCompileModsLocally`, and always set for an
+/// external mod, which no repository builds; the install is always tracked in the
+/// profile. When
 /// `compileLocally` is set but the development tools (the compiler) are not installed,
 /// the pre-phase replies `uiMissing` (like the launch entry points) and starts no op.
+///
+/// `replacesModId` names the other member of the mod's family - `x` for
+/// `external@x`, and the reverse - that the install takes the place of, keeping
+/// its configuration and settings. Anything else is refused with the null reply,
+/// so the webview cannot drive any other rename through it. Without it, the core
+/// refuses the install while the other member is installed.
 pub fn install_mod(ctx: &BridgeCtx, data: &Value) -> Result<Outcome, HostError> {
     let req: InstallModRequest = serde_json::from_value(data.clone())?;
     const KEY: &str = INSTALLED_MOD_DETAILS;
@@ -495,14 +505,28 @@ pub fn install_mod(ctx: &BridgeCtx, data: &Value) -> Result<Outcome, HostError> 
         .map(language)
         .unwrap_or_else(|| "en".to_owned());
 
-    let Some(metadata) = reconciled_metadata(ctx, &req.mod_source, &req.mod_id, &language) else {
+    // A submission is stored under `external@<id>` and declares the bare `<id>`.
+    let declared_id = if is_external_mod_id(&req.mod_id) {
+        bare_mod_id(&req.mod_id)
+    } else {
+        &req.mod_id
+    };
+    let Some(metadata) = reconciled_metadata(ctx, &req.mod_source, declared_id, &language) else {
         return Ok(Outcome::Reply(null_mod_details(&req.mod_id, KEY)));
     };
+    if req
+        .replaces_mod_id
+        .as_deref()
+        .is_some_and(|replaced| !same_family(replaced, &req.mod_id))
+    {
+        return Ok(Outcome::Reply(null_mod_details(&req.mod_id, KEY)));
+    }
 
-    let compile_locally = settings
-        .as_ref()
-        .map(|settings| settings.always_compile_mods_locally)
-        .unwrap_or(false);
+    let compile_locally = is_external_mod_id(&req.mod_id)
+        || settings
+            .as_ref()
+            .map(|settings| settings.always_compile_mods_locally)
+            .unwrap_or(false);
     // A local compile needs the development tools (the compiler); when they are not
     // installed, reply `uiMissing` so the front-end raises the install-dev-tools modal
     // instead of starting a compile that would fail. The download-precompiled path
@@ -527,7 +551,7 @@ pub fn install_mod(ctx: &BridgeCtx, data: &Value) -> Result<Outcome, HostError> 
         compile_locally,
         track_in_profile: true,
         pch_folder: None,
-        rename_from_storage_id: None,
+        rename_from_storage_id: req.replaces_mod_id,
     };
     start_mod_op(ctx, "installMod", &params, mod_op_completion(), context)
 }
@@ -572,12 +596,8 @@ pub fn compile_mod(ctx: &BridgeCtx, data: &Value) -> Result<Outcome, HostError> 
     else {
         return Ok(Outcome::Reply(null_mod_details(&params_in.mod_id, KEY)));
     };
-    // The stored id (possibly `local@<id>`) must match the source's bare `@id`.
-    let expected = params_in
-        .mod_id
-        .strip_prefix("local@")
-        .unwrap_or(&params_in.mod_id);
-    if metadata.id.as_deref() != Some(expected) {
+    // The stored id (possibly prefixed) must match the source's bare `@id`.
+    if metadata.id.as_deref() != Some(bare_mod_id(&params_in.mod_id)) {
         return Ok(Outcome::Reply(null_mod_details(&params_in.mod_id, KEY)));
     }
 
@@ -841,9 +861,10 @@ fn details_reply(mod_id: Value, key: &str, details: Value) -> Value {
 }
 
 /// The `installMod` envelope `data` (`{ modId, modSource, disabled?,
-/// loggingEnabled? }`, the front-end's `InstallModData`). `modSource` differs from
-/// the core param `source` and the storage id is the bare `modId`, so the request
-/// is decoded here and the typed `InstallModParams` is built from it.
+/// loggingEnabled?, replacesModId? }`, the front-end's `InstallModData`).
+/// `modSource` differs from the core param `source` and the storage id is the
+/// `modId`, so the request is decoded here and the typed `InstallModParams` is
+/// built from it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InstallModRequest {
@@ -853,6 +874,8 @@ struct InstallModRequest {
     disabled: Option<bool>,
     #[serde(default)]
     logging_enabled: Option<bool>,
+    #[serde(default)]
+    replaces_mod_id: Option<String>,
 }
 
 /// Invoke a core write command, logging and returning a core error so the reply can

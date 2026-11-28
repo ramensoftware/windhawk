@@ -1,0 +1,9 @@
+{
+  "command": "setRunAtStartup",
+  "type": "reply",
+  "data": {
+    "enabled": false,
+    "succeeded": false,
+    "conflictPath": "D:\\Tools\\Windhawk\\windhawk.exe"
+  }
+}

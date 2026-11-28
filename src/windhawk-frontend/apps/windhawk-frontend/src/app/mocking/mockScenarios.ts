@@ -20,7 +20,11 @@
  */
 
 import { ReviewPostError } from '@app/panel/shared/reviews/reviewPostError';
-import { ALL_VERSIONS, formatSuppression } from '@app/webviewIPCMessages';
+import {
+  ALL_VERSIONS,
+  formatSuppression,
+  isExternalModId,
+} from '@app/webviewIPCMessages';
 import { hugeModSource } from './largeModSource';
 import type { MockDataRegistry } from './MockRegistry';
 import {
@@ -107,6 +111,26 @@ function catalogEntryNamed(
 
 const nukedConfig = { ...enabledConfig, nuked: mockNukedReason };
 
+// The settings a portable copy reports: no scheduled task, so no value for it.
+const portableAppSettings = {
+  ...defaultMockData.appSettings,
+  disableRunUIScheduledTask: null,
+};
+
+// The defaults without external mods: none installed and none listed, which is
+// what a host serves when it does not fetch the external catalog.
+function withoutExternalMods<T>(slice: Record<string, T>): Record<string, T> {
+  return Object.fromEntries(
+    Object.entries(slice).filter(([modId]) => !isExternalModId(modId))
+  );
+}
+
+const noExternalMods = {
+  installedMods: withoutExternalMods(defaultMockData.installedMods),
+  modConfig: withoutExternalMods(defaultMockData.modConfig),
+  repositoryMods: withoutExternalMods(defaultMockData.repositoryMods),
+};
+
 export const mockScenarios: Record<string, MockScenario> = {
   empty: {
     description: 'A fresh machine: nothing installed, nothing to feature.',
@@ -169,6 +193,28 @@ export const mockScenarios: Record<string, MockScenario> = {
       modConfig: {
         'own-config-mod': { ...enabledConfig, userScope: 'active' },
         'own-config-inactive-mod': { ...enabledConfig, userScope: 'inactive' },
+      },
+    },
+  },
+
+  portable: {
+    description:
+      'A portable copy: no scheduled task to require elevation through, and an option to run at startup.',
+    data: {
+      appSettings: portableAppSettings,
+      runAtStartup: { available: true, enabled: false, otherTarget: null },
+    },
+  },
+
+  'portable-startup-taken': {
+    description:
+      "A portable copy whose Startup folder holds another copy's shortcut, which running this one at startup offers to replace.",
+    data: {
+      appSettings: portableAppSettings,
+      runAtStartup: {
+        available: true,
+        enabled: false,
+        otherTarget: 'D:\\Tools\\Windhawk\\windhawk.exe',
       },
     },
   },
@@ -281,6 +327,50 @@ export const mockScenarios: Record<string, MockScenario> = {
             }),
           },
         },
+      },
+    },
+  },
+
+  'external-mods-available': {
+    description:
+      'The option to show external mods is offered, and off: the machine has none.',
+    data: {
+      ...noExternalMods,
+      appSettings: { ...defaultMockData.appSettings, showExternalMods: false },
+      appUISettings: { ...defaultMockData.appUISettings, showExternalMods: false },
+    },
+  },
+
+  'external-mods-unavailable': {
+    description:
+      'The option to show external mods is withheld by the mod catalog, nothing offering it by hand, and the machine has none.',
+    data: {
+      ...noExternalMods,
+      appSettings: {
+        ...defaultMockData.appSettings,
+        showExternalMods: false,
+        externalModsUnavailable: true,
+      },
+      appUISettings: { ...defaultMockData.appUISettings, showExternalMods: false },
+    },
+  },
+
+  'external-catalog-failed': {
+    description:
+      'The external catalog could not be loaded: the regular catalog is listed without external mods.',
+    replies: {
+      // What the host serves for a failed external fetch: the regular catalog,
+      // and why the other did not load.
+      getRepositoryMods: (reply) => {
+        const mods = reply['mods'] as Record<string, unknown> | null;
+        return {
+          mods:
+            mods &&
+            Object.fromEntries(
+              Object.entries(mods).filter(([modId]) => !isExternalModId(modId))
+            ),
+          externalCatalogError: 'HTTP 503 fetching catalog_external.json',
+        };
       },
     },
   },

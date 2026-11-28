@@ -8,7 +8,8 @@
 //! `listInstalledMods`, and the profile read-modify-write), the temp-directory
 //! and delete subset the update download needs (a private folder for the
 //! installer, given up on the way out), create-dirs (the per-architecture
-//! compiled-DLL folders), and a write probe (whether a directory would take a
+//! compiled-DLL folders), a directory move (a mod's storage folder following
+//! its mod to a new id), and a write probe (whether a directory would take a
 //! write at all).
 
 use std::path::{Path, PathBuf};
@@ -154,6 +155,14 @@ pub trait Files: Send + Sync {
     /// A folder that a process holds something in, and that holds nothing the
     /// removal is forbidden to delete, is an `InUse` error.
     fn remove_dir_all(&self, path: &Path) -> Result<(), FileError>;
+
+    /// Move a directory and everything under it to `to`, on the same volume, in
+    /// one rename. An existing `to` is never replaced: the move fails, with an
+    /// `Other` error, and leaves both as they were. A missing `from` is a
+    /// `NotFound` error. A folder that a process holds something in, and whose
+    /// contents the access list allows deleting, is an `InUse` error, as for
+    /// [`remove_dir_all`](Self::remove_dir_all).
+    fn rename_dir(&self, from: &Path, to: &Path) -> Result<(), FileError>;
 
     /// Create a directory and all missing parents (the JS `fs.mkdirSync(p,
     /// {recursive: true})` the compiler does before writing a DLL). Succeeds if

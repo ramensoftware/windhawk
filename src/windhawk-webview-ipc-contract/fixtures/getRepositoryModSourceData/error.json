@@ -1,0 +1,17 @@
+{
+  "command": "getRepositoryModSourceData",
+  "type": "reply",
+  "data": {
+    "modId": "external@example",
+    "data": {
+      "source": null,
+      "metadata": null,
+      "readme": null,
+      "initialSettings": null
+    },
+    "error": {
+      "code": "SOURCE_HASH_MISMATCH",
+      "message": "the source served for mod 'external@example' is not the revision the external catalog lists: its SHA-256 is bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, not aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+}

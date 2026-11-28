@@ -1,0 +1,8 @@
+{
+  "command": "getRunAtStartup",
+  "type": "reply",
+  "data": {
+    "available": true,
+    "enabled": true
+  }
+}

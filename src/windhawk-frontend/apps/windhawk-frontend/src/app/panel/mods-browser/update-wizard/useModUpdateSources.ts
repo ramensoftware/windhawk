@@ -1,4 +1,5 @@
 import { useGetModSourceData, useGetRepositoryModSourceData } from '@app/webviewIPC';
+import type { WireError } from '@app/webviewIPCMessages';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 /**
@@ -22,6 +23,8 @@ export type ModUpdateSource = {
   // is given, what the row names as the target, and the 'new' side of the diff.
   source?: string;
   version?: string;
+  // The error a failed repository read's reply carried, where there was one.
+  error?: WireError;
   // The installed source, absent until a diff asks for it.
   installedStatus?: ModUpdateSourceStatus;
   installedSource?: string;
@@ -59,7 +62,18 @@ const newSourceReads = (): SourceReads => ({
   workers: 0,
 });
 
-export function useModUpdateSources(modIds: string[]) {
+// One empty map for every render that names no revisions, so `pump` keeps its
+// identity across them.
+const NO_REVISIONS: Record<string, string> = {};
+
+/**
+ * `revisions` names, by mod id, the revision an external mod is read at; a mod
+ * it leaves out is read at whatever the catalog lists.
+ */
+export function useModUpdateSources(
+  modIds: string[],
+  revisions: Record<string, string> = NO_REVISIONS
+) {
   const [sources, setSources] = useState<Record<string, ModUpdateSource>>({});
 
   // The state as the queue and the lazy fetches read it: they decide from it
@@ -104,7 +118,10 @@ export function useModUpdateSources(modIds: string[]) {
             modId;
             modId = reads.queue.shift()
           ) {
-            const result = await getRepositoryModSourceData({ modId });
+            const revision = revisions[modId];
+            const result = await getRepositoryModSourceData(
+              revision ? { modId, revision } : { modId }
+            );
             if (result.status !== 'reply' || readsRef.current !== reads) {
               // The read went away with the mount that made it - abandoned by
               // the IPC hook, or answered anyway by a mock host, which cancels
@@ -124,8 +141,14 @@ export function useModUpdateSources(modIds: string[]) {
                     status: 'ready',
                     source,
                     version: result.data.data.metadata?.version,
+                    error: undefined,
                   }
-                : { status: 'failed', source: undefined, version: undefined }
+                : {
+                    status: 'failed',
+                    source: undefined,
+                    version: undefined,
+                    error: result.data.error,
+                  }
             );
           }
         } finally {
@@ -133,7 +156,7 @@ export function useModUpdateSources(modIds: string[]) {
         }
       })();
     }
-  }, [getRepositoryModSourceData, patchSource]);
+  }, [getRepositoryModSourceData, patchSource, revisions]);
 
   // A mod needs fetching when nothing is known about it, and again when what is
   // known is that it is loading with nothing open for it - which is the state a

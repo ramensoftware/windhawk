@@ -1,8 +1,9 @@
+import { FocusOnMount } from '@app/components/FocusOnMount';
 import { InputWithContextMenu } from '@app/components/InputWithContextMenu';
 import useModalClose from '@app/panel/shared/useModalClose';
 import { testIdProps } from '@app/utils';
 import { Button, type InputRef, Modal, Radio, Typography } from 'antd';
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import styled from 'styled-components';
 import {
@@ -66,17 +67,6 @@ export function ModGroupMoveModal({ modIds, groups, onMove, onClose }: Props) {
   const [newName, setNewName] = useState('');
   const newNameRef = useRef<InputRef>(null);
 
-  // The field stands whether or not it is the choice in force, so the line does
-  // not change height as the choice moves onto it - which means it cannot be
-  // focused by arriving. Choosing to make a group is asking to name one, so the
-  // caret goes there as the choice is made, and on the way in, where it is the
-  // choice already in force.
-  useEffect(() => {
-    if (choice === NEW_CHOICE) {
-      newNameRef.current?.focus();
-    }
-  }, [choice]);
-
   const trimmedNewName = newName.trim();
   const newNameTaken =
     trimmedNewName !== '' && groupNameTaken(groups, trimmedNewName);
@@ -137,6 +127,12 @@ export function ModGroupMoveModal({ modIds, groups, onMove, onClose }: Props) {
             onChange={(e) => setNewName(e.target.value)}
             onPressEnter={handleMove}
           />
+          {/* The field stands whether or not it is the choice in force, so the
+              line does not change height as the choice moves onto it.
+              Choosing to make a group is asking to name one, so the caret goes
+              there as the choice is made, and on the way in, where it is the
+              choice already in force. */}
+          {choice === NEW_CHOICE && <FocusOnMount field={newNameRef} />}
         </Choice>
         <Choice>
           <Radio value={NONE_CHOICE} data-testid="mod-group-move-none">

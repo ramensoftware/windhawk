@@ -30,7 +30,7 @@ use windhawk_core_protocol::{
     ParseModSourceParams, ParsedModSource, SyncCatalogToProfileRequest,
 };
 
-use crate::commands::{app_settings, check_for_updates, language};
+use crate::commands::{app_settings, check_for_updates, is_external_mod_id, language};
 use crate::ipc::bridge::BridgeCtx;
 use crate::ipc::outcome::{AsyncKind, AsyncOp, Completion, FollowUp, Outcome, Terminal};
 use crate::ipc::reply;
@@ -47,7 +47,11 @@ pub fn get_featured_mods(ctx: &BridgeCtx, _data: &Value) -> Result<Outcome, Host
     start_async(
         ctx,
         "fetchCatalog",
-        &FetchCatalogParams { language: lang },
+        // Absent `external` leaves the external catalog to the core's rule.
+        &FetchCatalogParams {
+            language: lang,
+            external: None,
+        },
         featured_kind(),
         Value::Null,
         |error, ctx_value| featured_terminal(Err(error), ctx_value),
@@ -65,6 +69,7 @@ pub fn get_repository_mods(ctx: &BridgeCtx, _data: &Value) -> Result<Outcome, Ho
         "fetchCatalog",
         &FetchCatalogParams {
             language: lang.clone(),
+            external: None,
         },
         repository_mods_kind(),
         json!({ "language": lang, "checkForUpdates": check }),
@@ -101,8 +106,9 @@ fn repository_mods_kind() -> AsyncKind {
 }
 
 /// `getRepositoryModSourceData`: fetch the repo source for a (optional)
-/// version, then `parseModSource` on the FETCHED source. `Composite` - the
-/// follow-up input is not known until the fetch completes (it IS the source).
+/// version or external revision, then `parseModSource` on the FETCHED source.
+/// `Composite` - the follow-up input is not known until the fetch completes (it
+/// IS the source).
 pub fn get_repository_mod_source_data(ctx: &BridgeCtx, data: &Value) -> Result<Outcome, HostError> {
     let params: FetchRepoModSourceParams = serde_json::from_value(data.clone())?;
     let (lang, _) = settings_summary(ctx);
@@ -135,9 +141,17 @@ pub fn get_repository_mod_source_data(ctx: &BridgeCtx, data: &Value) -> Result<O
     )
 }
 
-/// `getModVersions`: a repository mod's version history. `Shaped`.
+/// `getModVersions`: a repository mod's version history. `Shaped`. An external
+/// mod has revisions, not versions to choose from, so its list is empty, with no
+/// core call.
 pub fn get_mod_versions(ctx: &BridgeCtx, data: &Value) -> Result<Outcome, HostError> {
     let params: FetchModVersionsParams = serde_json::from_value(data.clone())?;
+    if is_external_mod_id(&params.mod_id) {
+        return Ok(Outcome::Reply(to_wire(GetModVersionsReply {
+            mod_id: params.mod_id,
+            versions: json!([]),
+        })));
+    }
     let context = json!({ "modId": params.mod_id });
     start_async(
         ctx,

@@ -118,6 +118,18 @@ pub struct AppSettings {
     pub mod_tasks_dialog_delay: i64,
     pub safe_mode: bool,
     pub logging_verbosity: i64,
+    /// Whether external mods - submissions waiting for review, which nobody
+    /// has reviewed - are listed and can be installed. Turning it on is
+    /// refused while `external_mods_unavailable`. `serde(default)` like
+    /// `theme`, so a settings object from before the field still decodes.
+    #[serde(default)]
+    pub show_external_mods: bool,
+    /// Whether the option is withheld on this machine: the regular catalog
+    /// makes it unavailable, a person did not set `ExternalModsOptionAvailable`
+    /// in the settings tree, and it is off. Derived on every read and in no
+    /// patch: nothing but a person writes the stored value.
+    #[serde(default)]
+    pub external_mods_unavailable: bool,
     pub engine: EngineSettings,
 }
 
@@ -210,6 +222,8 @@ pub struct AppSettingsPatch {
     pub safe_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging_verbosity: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_external_mods: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<EngineSettingsPatch>,
 }
@@ -346,6 +360,15 @@ impl ModConfig {
     /// Whether this mod's stored suppression refuses an offer of `latest`.
     pub fn suppresses_update_offer(&self, latest: &str) -> bool {
         suppresses_update_offer(&self.updates_disabled_for_version, latest)
+    }
+
+    /// Whether this mod's stored suppression refuses every offer (`*`), which
+    /// is the one suppression that refuses an offer no version names.
+    pub fn suppresses_every_offer(&self) -> bool {
+        matches!(
+            parse_suppression(&self.updates_disabled_for_version),
+            Some(UpdateSuppression::All)
+        )
     }
 }
 
@@ -621,6 +644,8 @@ mod tests {
             mod_tasks_dialog_delay: 2000,
             safe_mode: false,
             logging_verbosity: 0,
+            show_external_mods: false,
+            external_mods_unavailable: false,
             engine: EngineSettings {
                 logging_verbosity: 0,
                 include: vec![],

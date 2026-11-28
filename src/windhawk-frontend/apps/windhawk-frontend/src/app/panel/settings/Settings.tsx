@@ -17,6 +17,8 @@ import { useCallback, useContext, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import styled from 'styled-components';
 
+import { RunAtStartup } from './RunAtStartup';
+import { ShowExternalMods } from './ShowExternalMods';
 import { UserDataSection } from './userData';
 
 const SettingsWrapper = styled.div`
@@ -224,6 +226,13 @@ function Settings() {
     advanced.engineInjectIntoGames;
   const excludeListHasWildcard = !!advanced.engineExclude.match(/^[ \t]*\*[ \t]*$/m);
 
+  // Read from the language's own strings: a missing or empty one would fall back
+  // to the English credits, which are a placeholder.
+  const showCredits =
+    !!appLanguage &&
+    appLanguage !== 'en' &&
+    !!i18n.getResource(appLanguage, 'translation', 'settings.language.credits');
+
   return (
     <SettingsWrapper data-testid="settings-page">
       <SettingsList>
@@ -261,7 +270,7 @@ function Settings() {
               label: languageDisplayName,
             }))}
           />
-          {appLanguage !== 'en' && (
+          {showCredits && (
             <SettingsNotice>
               <Trans
                 t={t}
@@ -320,6 +329,7 @@ function Settings() {
             }}
           />
         </SettingRow>
+        <RunAtStartup />
         <SettingRow data-testid="app-setting" data-setting-key="devModeOptOut">
           <SettingRowMeta
             title={t('settings.devMode.title')}
@@ -333,6 +343,16 @@ function Settings() {
             }}
           />
         </SettingRow>
+        {/* Withheld by the mod catalog unless offered by hand, and never while
+            it is on, so an option that is on can always be turned off. */}
+        {!appSettings.externalModsUnavailable && (
+          <ShowExternalMods
+            checked={!!appSettings.showExternalMods}
+            onChange={(checked) => {
+              void writeAppSettings({ showExternalMods: checked });
+            }}
+          />
+        )}
         <SettingRow>
           <SettingRowMeta
             title={t('settings.userData.title')}
@@ -449,22 +469,20 @@ function Settings() {
                     description={t('settings.modInitDialogDelay.description')}
                   />
                   <SettingInputNumber
-                    // Add 1000 to the displayed value, since that's the amount of
-                    // extra delay that's actually added in the app.
-                    value={1000 + (appSettings.modTasksDialogDelay ?? 0)}
-                    min={1000 + 400}
+                    value={appSettings.modTasksDialogDelay}
+                    min={400}
                     max={2147483647}
                     onChange={(value) => {
                       // An emptied field reports null, the one value the field lets
-                      // through without a range check. Taking the offset off it
-                      // would store -1000, far below the minimum declared above, so
-                      // an edit only commits once there is a number back in it.
+                      // through without a range check. It would parse to 0, below
+                      // the minimum declared above, so an edit only commits once
+                      // there is a number back in it.
                       if (value === null || value === undefined) {
                         return;
                       }
 
                       void writeAppSettings({
-                        modTasksDialogDelay: parseIntLax(value) - 1000,
+                        modTasksDialogDelay: parseIntLax(value),
                       });
                     }}
                   />

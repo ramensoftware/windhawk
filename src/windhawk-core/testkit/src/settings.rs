@@ -232,10 +232,16 @@ impl SettingsBackend for FakeSettings {
         self.check_fault()?;
         self.writes_lock()
             .record(format!("remove_tree {}", tree_key(tree)))?;
-        self.store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&tree_key(tree));
+        // Registry removes the subkey and every subkey below it; INI removes the
+        // one section, and the `<section>\<child>` sections stay.
+        let key = tree_key(tree);
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        match tree {
+            TreeLocation::Registry { .. } => store.retain(|k, _| !under_prefix(k, &key)),
+            TreeLocation::Ini { .. } => {
+                store.remove(&key);
+            }
+        }
         Ok(())
     }
 

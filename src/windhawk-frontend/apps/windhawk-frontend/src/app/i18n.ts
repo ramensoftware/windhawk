@@ -58,6 +58,7 @@ export function setLanguage(language?: string) {
     initialized = true;
   }
 
-  // Set document direction
+  // What the browser, screen readers, and page scripts take the page to be in.
+  document.documentElement.setAttribute('lang', effectiveLanguage);
   document.documentElement.setAttribute('dir', i18n.dir(effectiveLanguage));
 }

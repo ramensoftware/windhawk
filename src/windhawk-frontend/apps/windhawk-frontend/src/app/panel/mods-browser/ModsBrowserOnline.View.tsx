@@ -2,7 +2,7 @@ import { AppUISettingsContext } from '@app/appUISettings';
 import { DropdownModal, InputWithContextMenu } from '@app/components/InputWithContextMenu';
 import { ProgressSpin } from '@app/components/ProgressSpin';
 import { useNavigationBlock } from '@app/navigationBlock';
-import { formatCompactCount, isMobile } from '@app/utils';
+import { formatCompactCount, isExternalModId, isMobile } from '@app/utils';
 import type { ModMetadata, RepositoryDetails } from '@app/webviewIPCMessages';
 import {
   faArrowDownAZ,
@@ -12,7 +12,7 @@ import {
   faSort,
 } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
-import { Badge, Button, Empty, type InputRef, Result, Tooltip } from 'antd';
+import { Alert, Badge, Button, Empty, type InputRef, Result, Tooltip } from 'antd';
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useInfiniteScroll } from 'react-infinite-scroll-component';
@@ -24,12 +24,14 @@ import type {
   ModActionCallbacks,
 } from '../mod-details/ModDetails.App';
 import { ModCard } from '../shared';
+import { ExternalModIcon } from '../shared/ModKindIcon';
 import { type InstalledModEntry, type InstalledMods } from '../shared/installedMod';
 import { modHasUpdateOnOffer } from '../shared/updateOffer';
 import useKeyboardShortcut, { isTypingTarget } from '../shared/useKeyboardShortcut';
 import { type ModOperation } from './modOperation';
 import ModOperationModal from './ModOperationModal';
 import { isModPageFromApp, MODS_PATH } from './modsPath';
+import { useSearchAutoFocus } from './useSearchAutoFocus';
 
 const CenteredContainer = styled.div`
   display: flex;
@@ -74,6 +76,10 @@ const ResultsMessageWrapper = styled.div`
   margin-top: 85px;
 `;
 
+const ExternalCatalogErrorAlert = styled(Alert)`
+  margin-bottom: 20px;
+`;
+
 const ModsGrid = styled.div`
   display: grid;
   grid-template-columns: repeat(
@@ -108,6 +114,17 @@ const FilterMenu = styled.div`
       margin: 0;
     }
   }
+`;
+
+const FilterExternalAuthor = styled.span`
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+`;
+
+const FilterExternalIcon = styled(ExternalModIcon)`
+  width: 16px;
+  height: 16px;
 `;
 
 const FilterGroupTitle = styled.span`
@@ -163,6 +180,8 @@ interface OnlineModCardProps {
   modId: string;
   modMetadata: ModMetadata;
   repositoryDetails: RepositoryDetails;
+  // The revision an external entry lists.
+  listedRevision?: string;
   installedDetails?: InstalledModEntry;
   onDetailsButtonClick: () => void;
   navigate: NavigateFunction;
@@ -175,6 +194,7 @@ const OnlineModCard = memo(function OnlineModCard({
   modId,
   modMetadata,
   repositoryDetails,
+  listedRevision,
   installedDetails,
   onDetailsButtonClick,
   navigate,
@@ -192,9 +212,11 @@ const OnlineModCard = memo(function OnlineModCard({
           : undefined
       }
       title={modMetadata.name || modId}
+      isExternal={isExternalModId(modId)}
       description={modMetadata.description}
       modMetadata={modMetadata}
       repositoryDetails={repositoryDetails}
+      listedRevision={listedRevision}
       buttons={[
         /// #if WEBSITE
         {
@@ -258,6 +280,11 @@ const extractValidProcesses = (include: string[]): string[] => {
 
   return validProcesses;
 };
+
+const byCountThenName = (
+  a: { count: number; lowerName: string },
+  b: { count: number; lowerName: string }
+) => b.count - a.count || a.lowerName.localeCompare(b.lowerName);
 
 // Each mod adds `countOf(mod)` to the count of every item it names: by default
 // 1, which makes an item's count the number of mods naming it.
@@ -326,29 +353,45 @@ const extractItemsWithCounts = <TMod,>(
         lowerName,
       };
     })
-    .sort((a, b) => {
-      if (b.count !== a.count) {
-        return b.count - a.count;
-      }
-      return a.lowerName.localeCompare(b.lowerName);
-    });
+    .sort(byCountThenName);
 };
 
-// An author's count is the users of all their mods together.
+// The two kinds of author filter: an author of catalog mods, and an author an
+// external mod names, which is the submitter's own say and not one the catalog
+// checked.
+const AUTHOR_PREFIX = 'author';
+const EXTERNAL_AUTHOR_PREFIX = 'external-author';
+
+// An author's count is the users of all their mods together. A name that
+// catalog mods and external mods share is two entries, each listing the mods of
+// its own kind.
 export const extractAuthorsWithUsers = <TMod,>(
   repositoryMods: Record<string, TMod> | null,
   getModMetadata: (mod: TMod) => ModMetadata,
   getModDetails: (mod: TMod) => RepositoryDetails
 ) => {
-  return extractItemsWithCounts(
-    repositoryMods,
-    'author',
-    (mod) => {
-      const metadata = getModMetadata(mod);
-      return metadata.author ? [metadata.author] : [];
-    },
-    (mod) => getModDetails(mod).users
-  );
+  const catalogMods: Record<string, TMod> = {};
+  const externalMods: Record<string, TMod> = {};
+  for (const [modId, mod] of Object.entries(repositoryMods ?? {})) {
+    (isExternalModId(modId) ? externalMods : catalogMods)[modId] = mod;
+  }
+  const authorsOf = (mods: Record<string, TMod>, keyPrefix: string) =>
+    extractItemsWithCounts(
+      mods,
+      keyPrefix,
+      (mod) => {
+        const metadata = getModMetadata(mod);
+        return metadata.author ? [metadata.author] : [];
+      },
+      (mod) => getModDetails(mod).users
+    ).map((author) => ({
+      ...author,
+      external: keyPrefix === EXTERNAL_AUTHOR_PREFIX,
+    }));
+  return [
+    ...authorsOf(catalogMods, AUTHOR_PREFIX),
+    ...authorsOf(externalMods, EXTERNAL_AUTHOR_PREFIX),
+  ].sort(byCountThenName);
 };
 
 export const extractProcessesWithCounts = <TMod,>(
@@ -365,14 +408,35 @@ export const extractProcessesWithCounts = <TMod,>(
   );
 };
 
-const useFilterState = () => {
+// The "Source" filter's options: the catalog's mods, or the external ones.
+const SOURCE_CATALOG = 'source:catalog';
+const SOURCE_EXTERNAL = 'source:external';
+
+// `showSourceFilter`: whether the "Source" filter is offered, which it is while
+// external mods are listed. A source picked before they stopped being listed
+// is kept for when they are again, and filters nothing meanwhile.
+const useFilterState = (showSourceFilter: boolean) => {
   const [filterText, setFilterText] = useState('');
-  const [filterOptions, setFilterOptions] = useState<Set<string>>(new Set());
+  const [chosenFilterOptions, setFilterOptions] = useState<Set<string>>(
+    new Set()
+  );
   const [filterDropdownOpen, setFilterDropdownOpen] = useState(false);
   const [showAllAuthors, setShowAllAuthors] = useState(false);
   const [authorOrder, setAuthorOrder] = useState<'users' | 'alphabetical'>('users');
   const [showAllProcesses, setShowAllProcesses] = useState(false);
-  const [searchInputFocused, setSearchInputFocused] = useState(!isMobile);
+  const [searchInputFocused, setSearchInputFocused] = useState(false);
+
+  const filterOptions = useMemo(
+    () =>
+      showSourceFilter
+        ? chosenFilterOptions
+        : new Set(
+            [...chosenFilterOptions].filter(
+              (key) => key !== SOURCE_CATALOG && key !== SOURCE_EXTERNAL
+            )
+          ),
+    [chosenFilterOptions, showSourceFilter]
+  );
 
   const handleFilterChange = useCallback((key: string) => {
     setFilterOptions((prevOptions) => {
@@ -383,6 +447,13 @@ const useFilterState = () => {
         newOptions.delete('not-installed');
       } else if (key === 'not-installed' && newOptions.has('installed')) {
         newOptions.delete('installed');
+      }
+
+      // And for the source
+      if (key === SOURCE_CATALOG) {
+        newOptions.delete(SOURCE_EXTERNAL);
+      } else if (key === SOURCE_EXTERNAL) {
+        newOptions.delete(SOURCE_CATALOG);
       }
 
       // Toggle the clicked option
@@ -433,6 +504,11 @@ export interface ModsBrowserOnlineViewProps<TMod> {
   getModMetadata: (mod: TMod) => ModMetadata;
   getModMetadataEnglish: (mod: TMod) => ModMetadata | undefined;
   getModDetails: (mod: TMod) => RepositoryDetails;
+  // An external entry's revision and pull request, for a mode whose listing
+  // can carry one (app-only).
+  getModSubmission?: (mod: TMod) => { revision?: string; pullRequest?: string };
+  // Why the external catalog the host merged in did not load (app-only).
+  externalCatalogError?: string;
   // The mods on the machine, absent for a mode that has no machine. Held apart
   // from the listing rather than read off it: the listing describes the catalog,
   // and the machine is a thing the host goes on answering about separately.
@@ -480,6 +556,8 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
     getModMetadata,
     getModMetadataEnglish,
     getModDetails,
+    getModSubmission,
+    externalCatalogError,
     installedMods,
     showInstallationFilter,
     installModPending,
@@ -493,6 +571,27 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
+
+  const { devModeOptOut, showExternalMods = false } =
+    useContext(AppUISettingsContext);
+
+  // The mods this browser lists: external mods only while the option is on,
+  // even where the host served them - which it does while one is installed.
+  const listedMods = useMemo(
+    () =>
+      repositoryMods &&
+      (showExternalMods
+        ? repositoryMods
+        : Object.fromEntries(
+            Object.entries(repositoryMods).filter(
+              ([modId]) => !isExternalModId(modId)
+            )
+          )),
+    [repositoryMods, showExternalMods]
+  );
+
+  const [externalCatalogErrorDismissed, setExternalCatalogErrorDismissed] =
+    useState(false);
 
   // UI state managed internally
   const [sortingOrder, setSortingOrder] = useState('popular-top-rated');
@@ -520,11 +619,11 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
     setSearchInputFocused,
     handleFilterChange,
     handleClearFilters,
-  } = useFilterState();
-
-  const { devModeOptOut } = useContext(AppUISettingsContext);
+  } = useFilterState(showExternalMods);
 
   const searchInputRef = useRef<InputRef>(null);
+  const { autoFocus: searchAutoFocus, contextMenuItems: searchContextMenuItems } =
+    useSearchAutoFocus();
 
   // Keyboard shortcut: "/" to focus search (desktop only). Not offered while mod
   // details are shown, since the search input is hidden then.
@@ -552,26 +651,26 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
 
   // Extract filter data
   const authorFilters = useMemo(() => {
-    const authors = extractAuthorsWithUsers(repositoryMods, getModMetadata, getModDetails);
+    const authors = extractAuthorsWithUsers(listedMods, getModMetadata, getModDetails);
     return authorOrder === 'alphabetical'
       ? authors.sort((a, b) => a.lowerName.localeCompare(b.lowerName))
       : authors;
-  }, [repositoryMods, getModMetadata, getModDetails, authorOrder]);
+  }, [listedMods, getModMetadata, getModDetails, authorOrder]);
   const authorOrderLabel =
     authorOrder === 'users'
       ? t('explore.search.popular')
       : t('explore.search.alphabeticalOrder');
 
   const processFilters = useMemo(
-    () => extractProcessesWithCounts(repositoryMods, getModMetadata),
-    [repositoryMods, getModMetadata]
+    () => extractProcessesWithCounts(listedMods, getModMetadata),
+    [listedMods, getModMetadata]
   );
 
   const installedModsFilteredAndSorted = useMemo(() => {
     const filterWords = filterText.toLowerCase().split(/\s+/)
       .map(word => word.trim())
       .filter(word => word.length > 0);
-    return Object.entries(repositoryMods || {})
+    return Object.entries(listedMods || {})
       .filter(([modId, mod]) => {
         const metadata = getModMetadata(mod);
         const metadataEnglish = getModMetadataEnglish(mod);
@@ -599,18 +698,28 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
 
         // Collect selected authors and processes
         const selectedAuthors: string[] = [];
+        const selectedExternalAuthors: string[] = [];
         const selectedProcesses: string[] = [];
         let installedFilter: boolean | null = null;
+        let externalFilter: boolean | null = null;
 
         for (const key of filterOptions) {
-          if (key.startsWith('author:')) {
-            selectedAuthors.push(key.substring('author:'.length));
+          if (key.startsWith(`${AUTHOR_PREFIX}:`)) {
+            selectedAuthors.push(key.substring(AUTHOR_PREFIX.length + 1));
+          } else if (key.startsWith(`${EXTERNAL_AUTHOR_PREFIX}:`)) {
+            selectedExternalAuthors.push(
+              key.substring(EXTERNAL_AUTHOR_PREFIX.length + 1)
+            );
           } else if (key.startsWith('process:')) {
             selectedProcesses.push(key.substring('process:'.length));
           } else if (key === 'installed') {
             installedFilter = true;
           } else if (key === 'not-installed') {
             installedFilter = false;
+          } else if (key === SOURCE_EXTERNAL) {
+            externalFilter = true;
+          } else if (key === SOURCE_CATALOG) {
+            externalFilter = false;
           }
         }
 
@@ -622,10 +731,18 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
           }
         }
 
-        // Check author filter (OR logic within authors)
-        if (selectedAuthors.length > 0) {
+        if (externalFilter !== null && isExternalModId(modId) !== externalFilter) {
+          return false;
+        }
+
+        // Check author filter (OR logic within authors), each author matching
+        // the mods of its own kind
+        if (selectedAuthors.length > 0 || selectedExternalAuthors.length > 0) {
           const author = metadata.author?.toLowerCase();
-          if (!author || !selectedAuthors.some(a => a === author)) {
+          const authors = isExternalModId(modId)
+            ? selectedExternalAuthors
+            : selectedAuthors;
+          if (!author || !authors.includes(author)) {
             return false;
           }
         }
@@ -736,7 +853,7 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
 
         return 0;
       });
-  }, [repositoryMods, sortingOrder, filterText, filterOptions, getModMetadata, getModMetadataEnglish, getModDetails, installedModIds]);
+  }, [listedMods, sortingOrder, filterText, filterOptions, getModMetadata, getModMetadataEnglish, getModDetails, installedModIds]);
 
   const { sentinelRef } = useInfiniteScroll({
     dataLength: infiniteScrollLoadedItems,
@@ -777,9 +894,10 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
 
   // The list hides behind any address that names a mod, and a mod the catalog
   // does not have has no page: send that address to the list, once the catalog
-  // is in hand (a mod still being fetched is not one it lacks).
+  // is in hand (a mod still being fetched is not one it lacks). Nor has a mod
+  // the list does not show.
   const catalogLacksDisplayedMod =
-    !!displayedModId && !!repositoryMods && !repositoryMods[displayedModId];
+    !!displayedModId && !!listedMods && !listedMods[displayedModId];
   useEffect(() => {
     if (catalogLacksDisplayedMod) {
       navigate(MODS_PATH, { replace: true });
@@ -833,7 +951,8 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
           <SearchFilterContainer>
             <SearchFilterInput
               ref={searchInputRef}
-              autoFocus={!isMobile}
+              autoFocus={!isMobile && searchAutoFocus}
+              contextMenuItems={searchContextMenuItems}
               data-testid="mods-search"
               prefix={<FontAwesomeIcon icon={faSearch} />}
               placeholder={t(isMobile || searchInputFocused ? 'modSearch.placeholder' : 'modSearch.placeholderWithHint') as string}
@@ -876,6 +995,20 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
                       },
                     ],
                   }] : []),
+                  ...(showExternalMods ? [{
+                    type: 'group' as const,
+                    label: t('explore.filter.source.title'),
+                    children: [
+                      {
+                        label: t('explore.filter.source.catalog'),
+                        key: SOURCE_CATALOG,
+                      },
+                      {
+                        label: t('explore.filter.source.external'),
+                        key: SOURCE_EXTERNAL,
+                      },
+                    ],
+                  }] : []),
                   {
                     type: 'group',
                     label: (
@@ -900,7 +1033,16 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
                     ),
                     children: [
                       ...(showAllAuthors ? authorFilters : authorFilters.slice(0, 5)).map(author => ({
-                        label: author.name,
+                        label: author.external ? (
+                          <FilterExternalAuthor>
+                            {author.name}
+                            <Tooltip title={t('mod.external')} placement="right">
+                              <FilterExternalIcon aria-label={t('mod.external')} />
+                            </Tooltip>
+                          </FilterExternalAuthor>
+                        ) : (
+                          author.name
+                        ),
                         key: author.key,
                       })),
                       ...(authorFilters.length > 5 && !showAllAuthors ? [{
@@ -996,6 +1138,19 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
               </IconButton>
             </DropdownModal>
           </SearchFilterContainer>
+          {showExternalMods &&
+            externalCatalogError !== undefined &&
+            !externalCatalogErrorDismissed && (
+              <ExternalCatalogErrorAlert
+                type="warning"
+                showIcon
+                closable={{
+                  onClose: () => setExternalCatalogErrorDismissed(true),
+                }}
+                data-testid="external-catalog-error"
+                title={t('explore.externalCatalogError')}
+              />
+            )}
           {installedModsFilteredAndSorted.length === 0 ? (
             <ResultsMessageWrapper>
               <Empty
@@ -1014,6 +1169,7 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
                       modId={modId}
                       modMetadata={getModMetadata(mod)}
                       repositoryDetails={getModDetails(mod)}
+                      listedRevision={getModSubmission?.(mod).revision}
                       installedDetails={installedMods?.[modId]}
                       onDetailsButtonClick={markDetailsButtonClicked}
                       navigate={navigate}
@@ -1025,13 +1181,14 @@ export function ModsBrowserOnlineView<TMod>(props: ModsBrowserOnlineViewProps<TM
           )}
         </ModsContainer>
       </ContentWrapper>
-      {displayedModId && repositoryMods && repositoryMods[displayedModId] && (
+      {displayedModId && listedMods && listedMods[displayedModId] && (
         <ContentWrapper>
           <ModDetails
             modId={displayedModId}
             repositoryModDetails={{
-              metadata: getModMetadata(repositoryMods[displayedModId]),
-              details: getModDetails(repositoryMods[displayedModId]),
+              metadata: getModMetadata(listedMods[displayedModId]),
+              details: getModDetails(listedMods[displayedModId]),
+              ...getModSubmission?.(listedMods[displayedModId]),
             }}
             goBack={() => {
               // Back through the history when this page was pushed over one

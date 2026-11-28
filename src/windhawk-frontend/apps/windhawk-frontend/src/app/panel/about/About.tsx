@@ -4,6 +4,7 @@ import { useContext, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import styled from 'styled-components';
 import { ChangelogModal } from './ChangelogModal';
+import { LogoCursorTitle } from './LogoCursorTitle';
 import { UpdateModal } from './UpdateModal';
 
 const AboutContainer = styled.div`
@@ -19,6 +20,15 @@ const AboutContainer = styled.div`
 const AboutContent = styled.div`
   margin: auto;
   text-align: center;
+
+  // Layout containment makes the overflow of what is inside ink overflow, so
+  // the content turning within it is painted in full without reaching the
+  // page's scroll range.
+  contain: layout;
+`;
+
+const TurningContent = styled.div`
+  transition: transform 1s ease-in-out;
 `;
 
 const ContentSection = styled.div`
@@ -51,6 +61,7 @@ function About() {
 
   const [changelogModalOpen, setChangelogModalOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [contentTurns, setContentTurns] = useState(0);
 
   const { updateIsAvailable, updateIsAvailableBleedingEdge } = useContext(AppUISettingsContext);
 
@@ -67,85 +78,92 @@ function About() {
   return (
     <AboutContainer data-testid="about-page">
       <AboutContent>
-        <ContentSection>
-          <h1>
-            {t('about.title', {
-              version: currentVersion,
-            })}
-          </h1>
-          <h3>{t('about.subtitle')}</h3>
-          <h3>
-            <Trans
-              t={t}
-              i18nKey="about.credit"
-              values={{ author: 'Ramen Software' }}
-              components={[<a href="https://ramensoftware.com/">website</a>]}
-            />
-          </h3>
-        </ContentSection>
-        {(updateIsAvailable || updateIsAvailableBleedingEdge) && (
+        <TurningContent
+          data-testid="about-content"
+          style={
+            contentTurns ? { transform: `rotate(${contentTurns}turn)` } : undefined
+          }
+        >
           <ContentSection>
-            <Alert
-              title={<h3>{t('about.update.title')}</h3>}
-              description={
-                <UpdateNoticeDescription>
-                  <div>{t('about.update.subtitle')}</div>
-                  <ButtonGroup>
-                    <Button onClick={() => setChangelogModalOpen(true)}>
-                      {t('about.update.changelogButton')}
-                    </Button>
-                    <Button
-                      type="primary"
-                      onClick={() => setUpdateModalOpen(true)}
-                    >
-                      {t('general.actions.update')}
-                    </Button>
-                  </ButtonGroup>
-                </UpdateNoticeDescription>
-              }
-              type="info"
-            />
+            <LogoCursorTitle onRapidClicks={() => setContentTurns((n) => n + 1)}>
+              {t('about.title', {
+                version: currentVersion,
+              })}
+            </LogoCursorTitle>
+            <h3>{t('about.subtitle')}</h3>
+            <h3>
+              <Trans
+                t={t}
+                i18nKey="about.credit"
+                values={{ author: 'Ramen Software' }}
+                components={[<a href="https://ramensoftware.com/">website</a>]}
+              />
+            </h3>
           </ContentSection>
-        )}
-        <ContentSection>
-          <h1>{t('about.links.title')}</h1>
-          <div>
+          {(updateIsAvailable || updateIsAvailableBleedingEdge) && (
+            <ContentSection>
+              <Alert
+                title={<h3>{t('about.update.title')}</h3>}
+                description={
+                  <UpdateNoticeDescription>
+                    <div>{t('about.update.subtitle')}</div>
+                    <ButtonGroup>
+                      <Button onClick={() => setChangelogModalOpen(true)}>
+                        {t('about.update.changelogButton')}
+                      </Button>
+                      <Button
+                        type="primary"
+                        onClick={() => setUpdateModalOpen(true)}
+                      >
+                        {t('general.actions.update')}
+                      </Button>
+                    </ButtonGroup>
+                  </UpdateNoticeDescription>
+                }
+                type="info"
+              />
+            </ContentSection>
+          )}
+          <ContentSection>
+            <h1>{t('about.links.title')}</h1>
             <div>
-              <a href="https://windhawk.net/">{t('about.links.homepage')}</a>
+              <div>
+                <a href="https://windhawk.net/">{t('about.links.homepage')}</a>
+              </div>
+              <div>
+                <a href="https://github.com/ramensoftware/windhawk/wiki">
+                  {t('about.links.documentation')}
+                </a>
+              </div>
             </div>
+          </ContentSection>
+          <ContentSection>
+            <h1>{t('about.builtWith.title')}</h1>
             <div>
-              <a href="https://github.com/ramensoftware/windhawk/wiki">
-                {t('about.links.documentation')}
-              </a>
+              <div>
+                <a href="https://github.com/tauri-apps/tauri">Tauri</a>
+                {' - '}
+                {t('about.builtWith.tauri')}
+              </div>
+              <div>
+                <a href="https://github.com/VSCodium/vscodium">VSCodium</a>
+                {' - '}
+                {t('about.builtWith.vscodium')}
+              </div>
+              <div>
+                <a href="https://github.com/mstorsjo/llvm-mingw">LLVM MinGW</a>
+                {' - '}
+                {t('about.builtWith.llvmMingw')}
+              </div>
+              <div>
+                <a href="https://github.com/m417z/minhook-detours">MinHook-Detours</a>
+                {' - '}
+                {t('about.builtWith.minHook')}
+              </div>
+              <div>{t('about.builtWith.others')}</div>
             </div>
-          </div>
-        </ContentSection>
-        <ContentSection>
-          <h1>{t('about.builtWith.title')}</h1>
-          <div>
-            <div>
-              <a href="https://github.com/tauri-apps/tauri">Tauri</a>
-              {' - '}
-              {t('about.builtWith.tauri')}
-            </div>
-            <div>
-              <a href="https://github.com/VSCodium/vscodium">VSCodium</a>
-              {' - '}
-              {t('about.builtWith.vscodium')}
-            </div>
-            <div>
-              <a href="https://github.com/mstorsjo/llvm-mingw">LLVM MinGW</a>
-              {' - '}
-              {t('about.builtWith.llvmMingw')}
-            </div>
-            <div>
-              <a href="https://github.com/m417z/minhook-detours">MinHook-Detours</a>
-              {' - '}
-              {t('about.builtWith.minHook')}
-            </div>
-            <div>{t('about.builtWith.others')}</div>
-          </div>
-        </ContentSection>
+          </ContentSection>
+        </TurningContent>
       </AboutContent>
       <ChangelogModal
         open={changelogModalOpen}

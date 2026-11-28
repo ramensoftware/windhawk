@@ -21,7 +21,7 @@ class CTaskManagerDlg : public CDialogImpl<CTaskManagerDlg>,
 
     // Wait before showing the autonomous dialog in case the data is short
     // lived.
-    static constexpr int kAutonomousModeShowDelayDefault = 2000;
+    static constexpr int kAutonomousModeShowDelayDefault = 5000;
     static constexpr int kAutonomousModeShowDelayMin = 400;
 
     struct DialogOptions {

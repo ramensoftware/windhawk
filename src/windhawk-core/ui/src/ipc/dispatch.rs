@@ -30,6 +30,8 @@ pub fn dispatch(
         "getInitialAppSettings" => commands::app::get_initial_app_settings(ctx, data),
         "getAppSettings" => commands::app::get_app_settings(ctx, data),
         "updateAppSettings" => commands::app::update_app_settings(ctx, data),
+        "getRunAtStartup" => commands::startup::get_run_at_startup(ctx, data),
+        "setRunAtStartup" => commands::startup::set_run_at_startup(ctx, data),
         "getInstalledMods" => commands::mods::get_installed_mods(ctx, data),
         "getModConfig" => commands::mods::get_mod_config(ctx, data),
         "getModSettings" => commands::mods::get_mod_settings(ctx, data),

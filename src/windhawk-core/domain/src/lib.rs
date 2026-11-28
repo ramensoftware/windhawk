@@ -15,6 +15,7 @@
 
 mod compile_targets;
 mod dll_name;
+mod external;
 mod installer_lang;
 mod language;
 mod metadata;
@@ -33,10 +34,11 @@ pub use compile_targets::{
     ArchTarget, CompilationTarget, CompileArch, subfolders_for_arch, targets_for_arch,
 };
 pub use dll_name::{compiled_dll_name, ends_with_random_suffix, lcg_next_six, lcg_seed};
+pub use external::{is_revision_sha256, revision_sha256, same_author};
 pub use installer_lang::language_to_installer_lcid;
 pub use language::{DEFAULT_LANGUAGE, best_language_match};
 pub use metadata::{extract_metadata, extract_metadata_strict};
-pub use mod_id::{ModId, Version};
+pub use mod_id::{ModId, ModKind, Version};
 pub use model::{
     Condition, EngineSettingValue, MetadataError, ModMetadata, SettingItem, SettingValue,
     SettingsParseError,

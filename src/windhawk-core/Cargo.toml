@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0-alpha.8"
+version = "2.0.0-beta.1"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -79,6 +79,13 @@ jsonc-parser = { version = "0.34", default-features = false, features = [
     "serde",
 ] }
 thiserror = "2.0"
+# SHA-256 for an external mod's revision hash (domain::revision_sha256), the
+# value the external catalog publishes beside each submission's source URL and
+# the core checks a downloaded source against. A pure function, so it stays in
+# `domain` and is tested on every target rather than going behind a port to the
+# OS's CNG. Pinned to the version already in the tree through tauri-codegen;
+# default-features off drops `std`, which only adds `std::io::Write` impls.
+sha2 = { version = "0.10", default-features = false }
 # yaml-rust2 (not saphyr): the maintained, API-stable sibling from the same
 # author. Chosen over saphyr because its loader REJECTS duplicate mapping keys
 # (matching js-yaml, the TS implementation we replace), where saphyr silently

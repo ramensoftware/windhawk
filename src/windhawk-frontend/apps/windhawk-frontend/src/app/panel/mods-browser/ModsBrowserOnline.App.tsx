@@ -1,8 +1,10 @@
+import { familyMemberOf } from '@app/utils';
 import { editMod, forkMod, useGetRepositoryMods } from '@app/webviewIPC';
 import { type GetRepositoryModsReplyData } from '@app/webviewIPCMessages';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useCacheRepositoryListing } from '../mod-details/useRepositoryModName';
+import { useModGroups } from './groups';
 import { useModOperation } from './modOperation';
 import { ModsBrowserOnlineView } from './ModsBrowserOnline.View';
 import { useCancelModOperation } from './useCancelModOperation';
@@ -30,10 +32,18 @@ export function ModsBrowserOnlineApp({ ContentWrapper }: Props) {
     string,
     CatalogModDetails
   > | null>(null);
+  const [externalCatalogError, setExternalCatalogError] = useState<
+    string | undefined
+  >(undefined);
+
+  // The groups are the home screen's, but a family is grouped as one mod, so a
+  // member installed here takes the place of the one it replaced.
+  const { swapMembers: swapModGroupMembers } = useModGroups();
 
   const {
     installedMods,
     applyInstalledModsListing,
+    rereadInstalledMods,
     modWriteMark,
     installMod,
     installModPending,
@@ -42,7 +52,7 @@ export function ModsBrowserOnlineApp({ ContentWrapper }: Props) {
     enableMod,
     deleteMod,
     updateModRating,
-  } = useInstalledMods();
+  } = useInstalledMods({ onModReplaced: swapModGroupMembers });
 
   // IPC: Fetch repository mods. The listing is a catalog with the machine
   // joined into it, and the two are taken apart here: the catalog stands as
@@ -72,8 +82,12 @@ export function ModsBrowserOnlineApp({ ContentWrapper }: Props) {
       }
     }
     setCatalogMods(result.data.mods && catalog);
+    setExternalCatalogError(result.data.externalCatalogError);
     if (result.data.mods) {
-      cacheRepositoryListing(result.data.mods);
+      cacheRepositoryListing(
+        result.data.mods,
+        result.data.externalCatalogError
+      );
     }
     applyInstalledModsListing(installed, at);
     setInitialDataPending(false);
@@ -89,6 +103,18 @@ export function ModsBrowserOnlineApp({ ContentWrapper }: Props) {
       await refreshRepositoryMods();
     })();
   }, [refreshRepositoryMods]);
+
+  // The listing joins in only the installed mods it lists, and the other member
+  // of a mod's family is one it does not: the submission the catalog's entry
+  // overrides, or the catalog mod it no longer lists. An install of the mod on
+  // screen takes that one's place, so the machine's own listing is read for it.
+  const installsDisplayedMod =
+    !!modId && !!catalogMods?.[modId] && !installedMods?.[modId];
+  useEffect(() => {
+    if (installsDisplayedMod) {
+      rereadInstalledMods();
+    }
+  }, [modId, installsDisplayedMod, rereadInstalledMods]);
 
   // What the progress modal is covering: named where the operation is posted,
   // since the reply to it goes to the caller that posted it and says nothing to
@@ -115,6 +141,13 @@ export function ModsBrowserOnlineApp({ ContentWrapper }: Props) {
     []
   );
   const getModDetails = useCallback((mod: CatalogModDetails) => mod.details, []);
+  const getModSubmission = useCallback(
+    (mod: CatalogModDetails) => ({
+      revision: mod.source?.sha256,
+      pullRequest: mod.pullRequest,
+    }),
+    []
+  );
 
   // Build app props for ModDetails (only if modId is displayed)
   const modDetailsAppProps = useMemo(() => {
@@ -122,12 +155,28 @@ export function ModsBrowserOnlineApp({ ContentWrapper }: Props) {
       return undefined;
     }
 
+    // A mod whose family member is on the machine in its place is installed
+    // over that one: one member of a family runs at a time.
+    const familyMember = familyMemberOf(modId);
+    const replacesModId =
+      !installedMods?.[modId] && familyMember && installedMods?.[familyMember]
+        ? familyMember
+        : undefined;
+
     return {
       installedModDetails: installedMods?.[modId],
       loadRepositoryData: true,
+      replacesModId,
       actions: {
         installMod: (modSource: string) => {
-          trackModOperation({ modId }, installMod({ modId, modSource }));
+          trackModOperation(
+            { modId },
+            installMod(
+              replacesModId
+                ? { modId, modSource, replacesModId }
+                : { modId, modSource }
+            )
+          );
         },
         updateMod: (modSource: string) => {
           trackModOperation(
@@ -163,6 +212,8 @@ export function ModsBrowserOnlineApp({ ContentWrapper }: Props) {
       getModMetadata={getModMetadata}
       getModMetadataEnglish={getModMetadataEnglish}
       getModDetails={getModDetails}
+      getModSubmission={getModSubmission}
+      externalCatalogError={externalCatalogError}
       installedMods={installedMods}
       showInstallationFilter={true} // Show installation filter in the app build
       installModPending={installModPending}

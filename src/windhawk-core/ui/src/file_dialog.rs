@@ -14,10 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-    CoInitializeEx, CoTaskMemFree, CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FILEOPENDIALOGOPTIONS, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
@@ -27,15 +24,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR, w};
 
+use crate::com::ComApartment;
 use crate::lifecycle::window::MAIN_WINDOW_CLASS;
 
 /// `HRESULT_FROM_WIN32(ERROR_CANCELLED)`: the `IFileDialog::Show` result when the
 /// user dismisses the picker - a benign no-op, told apart from a real failure.
 const ERROR_CANCELLED_HRESULT: HRESULT = HRESULT(0x8007_04C7u32 as i32);
-
-/// `RPC_E_CHANGED_MODE`: `CoInitializeEx` rejecting STA because the thread is already
-/// an MTA. The dialog still works, so we proceed - just without owning the uninit.
-const RPC_E_CHANGED_MODE: HRESULT = HRESULT(0x8001_0106u32 as i32);
 
 /// How long the picker waits for [`start_point`] before opening without one.
 /// Testing whether a path exists is the first touch of its volume: a reachable
@@ -297,37 +291,6 @@ fn main_window_owner() -> Option<HWND> {
     // SAFETY: FindWindowW reads window state; a null window-name matches any title. A
     // missing window is `Err` (a null handle), which `.ok()` turns into `None`.
     unsafe { FindWindowW(&HSTRING::from(MAIN_WINDOW_CLASS), PCWSTR::null()) }.ok()
-}
-
-/// A COM apartment held for the lifetime of a dialog. Entering initializes the
-/// worker thread as STA (the modal picker needs it); `owned` tracks whether this
-/// guard performed the init, so `Drop` balances it - a thread already in an MTA
-/// (`RPC_E_CHANGED_MODE`) is used as-is and left untouched.
-struct ComApartment {
-    owned: bool,
-}
-
-impl ComApartment {
-    fn enter() -> Option<ComApartment> {
-        // SAFETY: CoInitializeEx is always safe to call; STA suits the modal dialog.
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        if hr.is_ok() {
-            Some(ComApartment { owned: true })
-        } else if hr == RPC_E_CHANGED_MODE {
-            Some(ComApartment { owned: false })
-        } else {
-            None
-        }
-    }
-}
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        if self.owned {
-            // SAFETY: balanced with the successful CoInitializeEx on this thread.
-            unsafe { CoUninitialize() };
-        }
-    }
 }
 
 #[cfg(test)]

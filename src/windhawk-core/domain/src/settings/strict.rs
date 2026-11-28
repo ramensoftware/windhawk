@@ -35,15 +35,15 @@ const FORMATS: &[(&str, Applies)] = &[
     (
         "colorRgb",
         Applies::StringLeaf {
-            accepts: |text| is_hex_color(text, 6),
-            expected: "a #RRGGBB color",
+            accepts: |text| text.is_empty() || is_hex_color(text, 6),
+            expected: "empty or a #RRGGBB color",
         },
     ),
     (
         "colorArgb",
         Applies::StringLeaf {
-            accepts: |text| is_hex_color(text, 8),
-            expected: "a #AARRGGBB color",
+            accepts: |text| text.is_empty() || is_hex_color(text, 8),
+            expected: "empty or a #AARRGGBB color",
         },
     ),
     (
@@ -277,16 +277,19 @@ fn is_hex_color(text: &str, digits: usize) -> bool {
         .is_some_and(|hex| hex.len() == digits && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Empty, or an absolute Windows path: a drive root (`C:\`, `C:/`) or a UNC
-/// path (`\\server\share`).
+/// Empty, or an absolute Windows path: a drive root (`C:\`) or a UNC path
+/// (`\\server\share`), holding none of the characters Windows refuses in a path
+/// (`"`, `*`, `/`, `<`, `>`, `|`, `?`, U+0000 to U+001F, and a `:` past the
+/// drive's).
 fn is_empty_or_absolute_path(text: &str) -> bool {
-    let is_separator = |b: u8| b == b'\\' || b == b'/';
-    match text.as_bytes() {
-        [] => true,
-        [drive, b':', separator, ..] => drive.is_ascii_alphabetic() && is_separator(*separator),
-        [first, second, _, ..] => is_separator(*first) && is_separator(*second),
-        _ => false,
-    }
+    const REFUSED: &[u8] = b"\"*/<>:|?";
+    let rest = match text.as_bytes() {
+        [] => return true,
+        [drive, b':', b'\\', rest @ ..] if drive.is_ascii_alphabetic() => rest,
+        [b'\\', b'\\', rest @ ..] if !rest.is_empty() => rest,
+        _ => return false,
+    };
+    !rest.iter().any(|&b| b < b' ' || REFUSED.contains(&b))
 }
 
 /// Empty (no hotkey), or `[ctrl+][alt+][shift+][win+]<vk>`: the modifiers
@@ -484,16 +487,35 @@ mod tests {
         for (format, expected, values) in [
             (
                 "colorRgb",
-                "a #RRGGBB color",
-                &["'123456'", "'#12345'", "'#GG0000'", "''", "'#80FFFFFF'"][..],
+                "empty or a #RRGGBB color",
+                &["'123456'", "'#12345'", "'#GG0000'", "'#'", "'#80FFFFFF'"][..],
             ),
-            ("colorArgb", "a #AARRGGBB color", &["'#FFFFFF'"]),
+            ("colorArgb", "empty or a #AARRGGBB color", &["'#FFFFFF'"]),
             (
                 "filePath",
                 "empty or an absolute path",
-                &["'sounds\\ding.wav'", "'%windir%\\ding.wav'"],
+                &[
+                    "'sounds\\ding.wav'",
+                    "'%windir%\\ding.wav'",
+                    "'c:/x/y.wav'",
+                    "'C:\\x/y.wav'",
+                    "'//server/share'",
+                    "'\\\\'",
+                    "'C:\\x\"y.wav'",
+                    "'C:\\x<y>.wav'",
+                    "'C:\\x:y.wav'",
+                    "'C:\\x|y.wav'",
+                    "'C:\\x?.wav'",
+                    "'C:\\*.wav'",
+                    "'C:\\x\ty.wav'",
+                    "'\\\\server\\share:x'",
+                ],
             ),
-            ("folderPath", "empty or an absolute path", &["'C:'"]),
+            (
+                "folderPath",
+                "empty or an absolute path",
+                &["'C:'", "'C:/'"],
+            ),
             (
                 "hotkey",
                 "empty or a hotkey such as ctrl+alt+84",
@@ -522,9 +544,14 @@ mod tests {
         }
         for (format, value) in [
             ("colorRgb", "'#AbCdEf'"),
+            ("colorRgb", "''"),
             ("colorArgb", "'#80ffffff'"),
-            ("filePath", "'c:/x/y.wav'"),
+            ("colorArgb", "''"),
+            ("filePath", "'c:\\x\\y.wav'"),
             ("filePath", "'\\\\server\\share\\y.wav'"),
+            ("filePath", "'D:\\Program Files (x86)\\x #1.wav'"),
+            ("filePath", "'C:\\\u{e9}t\u{e9}\\ding.wav'"),
+            ("folderPath", "'C:\\'"),
             ("fontFamily", "''"),
             ("hotkey", "''"),
             ("hotkey", "'115'"),
@@ -539,7 +566,7 @@ mod tests {
     fn each_element_of_a_string_array_is_checked() {
         assert_eq!(
             strict_error("- a: ['#FFFFFF', 'FFFFFF']\n  $format: colorRgb"),
-            "Failed to parse settings: instance[0].a[1] default 'FFFFFF' is not a #RRGGBB color"
+            "Failed to parse settings: instance[0].a[1] default 'FFFFFF' is not empty or a #RRGGBB color"
         );
     }
 
@@ -548,11 +575,11 @@ mod tests {
         for (yaml, cause) in [
             (
                 "- g:\n  - c: '#FFF'\n    $format: colorRgb",
-                "instance[0].g[0].c default '#FFF' is not a #RRGGBB color",
+                "instance[0].g[0].c default '#FFF' is not empty or a #RRGGBB color",
             ),
             (
                 "- rows:\n  - - c: '#FFFFFF'\n      $format: colorRgb\n  - - c: red",
-                "instance[0].rows[1][0].c default 'red' is not a #RRGGBB color",
+                "instance[0].rows[1][0].c default 'red' is not empty or a #RRGGBB color",
             ),
             (
                 concat!(
@@ -563,7 +590,7 @@ mod tests {
                     "  - - g:\n",
                     "      - c: red",
                 ),
-                "instance[0].rows[1][0].g[0].c default 'red' is not a #RRGGBB color",
+                "instance[0].rows[1][0].g[0].c default 'red' is not empty or a #RRGGBB color",
             ),
             (
                 concat!(
@@ -575,7 +602,7 @@ mod tests {
                     "      - - c: '#000000'\n",
                     "      - - c: red",
                 ),
-                "instance[0].rows[1][0].sub[1][0].c default 'red' is not a #RRGGBB color",
+                "instance[0].rows[1][0].sub[1][0].c default 'red' is not empty or a #RRGGBB color",
             ),
         ] {
             assert_eq!(

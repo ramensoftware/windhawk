@@ -18,6 +18,14 @@ const LIGHT_TEXT_MUTED = 'rgba(0, 0, 0, 0.6)';
 // Deeper than antd's #fadb14, so the stars do not wash out on the white card.
 const LIGHT_RATE_STAR = '#e6c200';
 
+// antd's light borderless-card shadow, cast in white. antd's own dark one is
+// the same glow at a fifth of the strength, which barely shows.
+const DARK_STUCK_SHADOW = [
+  '0 1px 2px 0 rgba(255, 255, 255, 0.05)',
+  '0 1px 6px -1px rgba(255, 255, 255, 0.03)',
+  '0 2px 4px 0 rgba(255, 255, 255, 0.03)',
+].join(', ');
+
 function buildAntdTheme(resolved: ResolvedTheme): ThemeConfig {
   const algorithm = ALGORITHM[resolved];
   const base = theme.getDesignToken({ algorithm });
@@ -165,6 +173,11 @@ const APP_COLORS: Record<ResolvedTheme, Record<string, string>> = {
     '--whui-diff-code-insert-edit': '#00462f',
     '--whui-diff-code-delete-edit': '#4e2436',
     '--whui-diff-omit': 'rgba(255, 255, 255, 0.04)',
+    // The shield an external mod is marked with: antd's bright yellow (the
+    // light palette's, which outshines the dark one's) around a dark mark.
+    '--whui-external-mod-icon': '#fadb14',
+    '--whui-external-mod-icon-edge': '#fadb14',
+    '--whui-external-mod-icon-mark': 'rgba(0, 0, 0, 0.88)',
   },
   light: {
     // A shade below the white card, so the two layers read distinctly.
@@ -197,6 +210,11 @@ const APP_COLORS: Record<ResolvedTheme, Record<string, string>> = {
     '--whui-diff-code-insert-edit': '#acf2bd',
     '--whui-diff-code-delete-edit': '#fdb8c0',
     '--whui-diff-omit': 'rgba(0, 0, 0, 0.03)',
+    // The same shield, edged a shade deeper: the white card all but swallows
+    // the yellow's own outline.
+    '--whui-external-mod-icon': '#fadb14',
+    '--whui-external-mod-icon-edge': '#d4b106',
+    '--whui-external-mod-icon-mark': 'rgba(0, 0, 0, 0.88)',
   },
 };
 
@@ -223,6 +241,11 @@ export function themeVariables(resolved: ResolvedTheme): Record<string, string> 
     '--whui-focus-ring': token.controlOutline,
     '--whui-border': token.colorBorderSecondary,
     '--whui-border-strong': token.colorBorder,
+    // antd's error color, which it draws a number field's value outside the
+    // field's bounds in, and its warning color, a shade deeper on the light
+    // theme, where antd's own gold is faint as text on the white card.
+    '--whui-error': token.colorError,
+    '--whui-warning': resolved === 'light' ? token.gold7 : token.colorWarning,
     // antd's corners: a chip or an item inside a control, a control, and a
     // container such as a card.
     '--whui-radius-sm': `${token.borderRadiusSM}px`,
@@ -230,7 +253,8 @@ export function themeVariables(resolved: ResolvedTheme): Record<string, string> 
     '--whui-radius-lg': `${token.borderRadiusLG}px`,
     // The edge of a bar pinned over content that scrolls under it: antd's
     // shadow for a borderless card.
-    '--whui-stuck-shadow': token.boxShadowTertiary,
+    '--whui-stuck-shadow':
+      resolved === 'light' ? token.boxShadowTertiary : DARK_STUCK_SHADOW,
     '--whui-rate-star':
       resolved === 'light' ? LIGHT_RATE_STAR : token.yellow6,
     // The links on the dark theme's tooltip surface, a gray antd's link blue

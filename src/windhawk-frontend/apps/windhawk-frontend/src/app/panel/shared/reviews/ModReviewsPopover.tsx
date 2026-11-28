@@ -149,7 +149,8 @@ interface Props {
   // The catalog's count, which is what the card draws before any document is
   // fetched.
   reviews: number;
-  children: ReactNode;
+  // The element the popover hangs off, handed what "Show more" does.
+  children: (openModal: () => void) => ReactNode;
 }
 
 /**
@@ -162,13 +163,18 @@ export function ModReviewsPopover({ modId, modName, reviews, children }: Props) 
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
 
+  const openModal = () => {
+    setPopoverOpen(false);
+    setModalOpen(true);
+  };
+
   return (
     <>
       <Popover
         open={popoverOpen}
-        // Kept shut while the modal is up: the pointer entering the popover
-        // schedules an open (the hover delay) that closing it on "Show more"
-        // does not cancel.
+        // Kept shut while the modal is up: the pointer entering the trigger or
+        // the popover schedules an open (the hover delay) that opening the
+        // modal does not cancel.
         onOpenChange={(open) => setPopoverOpen(open && !modalOpen)}
         mouseEnterDelay={OPEN_DELAY_SECONDS}
         placement="bottom"
@@ -176,14 +182,11 @@ export function ModReviewsPopover({ modId, modName, reviews, children }: Props) 
           <ModReviewsPopoverContent
             modId={modId}
             reviews={reviews}
-            onShowMore={() => {
-              setPopoverOpen(false);
-              setModalOpen(true);
-            }}
+            onShowMore={openModal}
           />
         }
       >
-        {children}
+        {children(openModal)}
       </Popover>
       {modalOpen && (
         <ModReviewsModal

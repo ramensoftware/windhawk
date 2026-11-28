@@ -25,11 +25,16 @@ void MySysFreeString(BSTR bstrString) {
 
 namespace {
 
+struct SymbolServerContext {
+    SymbolEnum::Callbacks* callbacks;
+    bool customSymbolServer;
+};
+
 // Created on first use rather than as a global, since the ThreadLocal
 // constructor allocates an FLS slot and throws if that fails, and a global
 // would run it during DLL_PROCESS_ATTACH in every injected process.
-SymbolEnum::Callbacks*& GetThreadSymbolServerCallbacks() {
-    STATIC_INIT_ONCE(ThreadLocal<SymbolEnum::Callbacks*>, s);
+SymbolServerContext*& GetThreadSymbolServerContext() {
+    STATIC_INIT_ONCE(ThreadLocal<SymbolServerContext*>, s);
     return *s;
 }
 
@@ -51,7 +56,27 @@ std::wstring GetSymbolsSearchPath(PCWSTR symbolServer) {
     return symSearchPath;
 }
 
-void LogSymbolServerEvent(PCSTR msg) {
+// Logs the lines framed by asterisks, one log call per line, since log viewers
+// may show each debug output string as a single line.
+void LogNoticeBox(std::initializer_list<PCWSTR> lines) {
+    size_t width = 0;
+    for (PCWSTR line : lines) {
+        size_t lineLen = wcslen(line);
+        if (lineLen > width) {
+            width = lineLen;
+        }
+    }
+
+    std::wstring border(width + 4, L'*');
+
+    LOG(L"%s", border.c_str());
+    for (PCWSTR line : lines) {
+        LOG(L"* %-*s *", wil::safe_cast<int>(width), line);
+    }
+    LOG(L"%s", border.c_str());
+}
+
+void LogSymbolServerEvent(PCSTR msg, bool customSymbolServer) {
     // Trim leading and trailing whitespace and control characters (mainly \b
     // which is used for console output).
 
@@ -72,6 +97,55 @@ void LogSymbolServerEvent(PCSTR msg) {
     }
 
     VERBOSE(L"%.*S", wil::safe_cast<int>(len), p);
+
+    constexpr char resultPrefix[] = "RESULT: 0x";
+    constexpr size_t resultPrefixLen = ARRAYSIZE(resultPrefix) - 1;
+
+    PCSTR result = strstr(p, resultPrefix);
+    if (!result) {
+        return;
+    }
+
+    switch (strtoul(result + resultPrefixLen, nullptr, 16)) {
+        // ERROR_INTERNET_CANNOT_CONNECT, ERROR_INTERNET_NAME_NOT_RESOLVED.
+        case 0x800C2EFD:
+        case 0x800C2EE7:
+            LogNoticeBox({
+                L"SYMBOL DOWNLOAD FAILED: CANNOT CONNECT TO THE SYMBOL SERVER",
+                L"",
+                L"The symbols required by the mod could not be downloaded",
+                L"because the connection to the symbol server failed. Check",
+                L"the internet connection and the network settings (such as",
+                L"DNS and proxy), and make sure that no firewall or security",
+                L"software blocks the connection.",
+            });
+            break;
+
+        // HTTP_STATUS_NOT_FOUND.
+        case 0x80190194:
+            if (customSymbolServer) {
+                LogNoticeBox({
+                    L"SYMBOL DOWNLOAD FAILED: SYMBOLS ARE NOT AVAILABLE",
+                    L"",
+                    L"The symbol server specified by the mod doesn't have the",
+                    L"symbols required by the mod. Most likely, the symbols",
+                    L"for this version of the module haven't been published",
+                    L"there yet. Wait until the symbols are published, or",
+                    L"switch to a different version of the module.",
+                });
+            } else {
+                LogNoticeBox({
+                    L"SYMBOL DOWNLOAD FAILED: SYMBOLS ARE NOT AVAILABLE",
+                    L"",
+                    L"The symbol server doesn't have the symbols required by",
+                    L"the mod. Most likely, Microsoft hasn't published the",
+                    L"symbols for this Windows build yet. Wait until the",
+                    L"symbols are published, or switch to a different Windows",
+                    L"build, for example by uninstalling the latest update.",
+                });
+            }
+            break;
+    }
 }
 
 int PercentFromSymbolServerEvent(PCSTR msg) {
@@ -125,10 +199,12 @@ int PercentFromSymbolServerEvent(PCSTR msg) {
 BOOL CALLBACK SymbolServerCallback(UINT_PTR action,
                                    ULONG64 data,
                                    ULONG64 context) noexcept try {
-    SymbolEnum::Callbacks* callbacks = GetThreadSymbolServerCallbacks();
-    if (!callbacks) {
+    SymbolServerContext* serverContext = GetThreadSymbolServerContext();
+    if (!serverContext) {
         return FALSE;
     }
+
+    SymbolEnum::Callbacks* callbacks = serverContext->callbacks;
 
     switch (action) {
         case SSRVACTION_QUERYCANCEL: {
@@ -142,7 +218,7 @@ BOOL CALLBACK SymbolServerCallback(UINT_PTR action,
 
         case SSRVACTION_EVENT: {
             IMAGEHLP_CBA_EVENT* evt = (IMAGEHLP_CBA_EVENT*)data;
-            LogSymbolServerEvent(evt->desc);
+            LogSymbolServerEvent(evt->desc, serverContext->customSymbolServer);
             int percent = PercentFromSymbolServerEvent(evt->desc);
             if (percent >= 0 && callbacks->notifyProgress) {
                 callbacks->notifyProgress(percent);
@@ -553,9 +629,13 @@ SymbolEnum::SymbolEnum(PCWSTR modulePath,
 
     std::wstring symSearchPath = GetSymbolsSearchPath(symbolServer);
 
-    GetThreadSymbolServerCallbacks() = &callbacks;
+    SymbolServerContext symbolServerContext{
+        .callbacks = &callbacks,
+        .customSymbolServer = symbolServer != nullptr,
+    };
+    GetThreadSymbolServerContext() = &symbolServerContext;
     auto msdiaCallbacksCleanup =
-        wil::scope_exit([] { GetThreadSymbolServerCallbacks() = nullptr; });
+        wil::scope_exit([] { GetThreadSymbolServerContext() = nullptr; });
 
     DiaLoadCallback diaLoadCallback;
     THROW_IF_FAILED(diaSource->loadDataForExe(modulePath, symSearchPath.c_str(),

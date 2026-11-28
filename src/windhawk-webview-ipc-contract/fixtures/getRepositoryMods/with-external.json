@@ -1,0 +1,100 @@
+{
+  "command": "getRepositoryMods",
+  "type": "reply",
+  "data": {
+    "mods": {
+      "accent-color-sync": {
+        "repository": {
+          "metadata": {
+            "name": "Accent Color Sync",
+            "version": "1.3",
+            "author": "Author"
+          },
+          "details": {
+            "users": 1169,
+            "rating": 9,
+            "ratingBreakdown": [
+              0,
+              0,
+              1,
+              2,
+              30
+            ],
+            "defaultSorting": 1169,
+            "published": 1700000000000,
+            "updated": 1710000000000
+          },
+          "featured": true
+        }
+      },
+      "external@sub-mod": {
+        "repository": {
+          "metadata": {
+            "name": "Sub Mod",
+            "version": "1.1",
+            "author": "Someone",
+            "github": "https://github.com/someone"
+          },
+          "details": {
+            "users": 37,
+            "rating": 8,
+            "ratingBreakdown": [
+              0,
+              0,
+              1,
+              2,
+              5
+            ],
+            "defaultSorting": 37,
+            "trendingSorting": 0.41,
+            "published": 1762000000000,
+            "updated": 1762900000000
+          },
+          "source": {
+            "url": "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/0123456789abcdef0123456789abcdef01234567/mods/sub-mod.wh.cpp",
+            "sha256": "9b2e5f1d4c3b2a19087f6e5d4c3b2a1908f7e6d5c4b3a29180796857463041c7"
+          },
+          "pullRequest": "https://github.com/ramensoftware/windhawk-mods/pull/1234"
+        },
+        "installed": {
+          "metadata": {
+            "version": "1.0",
+            "name": "Sub Mod",
+            "description": "Does one thing",
+            "author": "Someone",
+            "github": "https://github.com/someone"
+          },
+          "config": {
+            "libraryFileName": "external@sub-mod_1.0_1.dll",
+            "disabled": false,
+            "loggingEnabled": false,
+            "debugLoggingEnabled": false,
+            "include": [
+              "explorer.exe"
+            ],
+            "exclude": [],
+            "includeCustom": [],
+            "excludeCustom": [],
+            "includeExcludeCustomOnly": false,
+            "patternsMatchCriticalSystemProcesses": false,
+            "architecture": [
+              "x86-64"
+            ],
+            "version": "1.0",
+            "updatesDisabledForVersion": "",
+            "userScope": "none",
+            "nuked": ""
+          },
+          "userRating": 4,
+          "latestVersion": null,
+          "sourceSha256": "1f3c0a4d5e6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4de9a0",
+          "externalOffer": {
+            "kind": "revision",
+            "version": "1.1",
+            "sha256": "9b2e5f1d4c3b2a19087f6e5d4c3b2a1908f7e6d5c4b3a29180796857463041c7"
+          }
+        }
+      }
+    }
+  }
+}

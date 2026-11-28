@@ -9,6 +9,7 @@
  * from a move to another version, which only a mod that is there can.
  */
 
+import { type ExternalOffer } from '@app/webviewIPCMessages';
 import { type InstalledModEntry } from '../shared/installedMod';
 import { type UpdateOffer } from '../shared/updateOffer';
 
@@ -45,6 +46,10 @@ type OfferAction =
       // refused is none to refuse again, and over a version asked for by name
       // the action is that version, whatever the offer is doing.
       refusableVersion: string | null;
+      // What an external mod's offer is of: another revision, which a version
+      // label does not name and so no pin can hold off, or the catalog mod in
+      // its place. Null for every other mod.
+      external: ExternalOffer['kind'] | null;
     }
   | {
       kind: 'allow-updates';
@@ -60,7 +65,9 @@ type OfferAction =
 // there but was never compiled is compiled, and one that was compiled is turned
 // on or off.
 type ModAction =
-  | { kind: 'install'; blockedBy?: InstallBlock }
+  // `replacesFamilyMember`: the other member of the mod's family is installed,
+  // and the install takes its place.
+  | { kind: 'install'; blockedBy?: InstallBlock; replacesFamilyMember: boolean }
   | { kind: 'compile' }
   // A nuked mod is turned on by nothing the user does here: it is shown off,
   // whatever its switch says, and the host refuses to turn it on.
@@ -89,7 +96,8 @@ export type HeaderActions = {
   rate: boolean;
   // Whether the mod's reviews can be opened for reading and writing, on the
   // same terms as the rating: a review is written about the copy on the
-  // machine, and a local mod has no page for one.
+  // machine, and a local mod has no page for one. Nor does an external mod,
+  // whose code is about to change under review.
   review: boolean;
   // The copy on the machine as the catalog left it: nuked, for the reason
   // stored with it, and restored by taking the offer or only by the catalog
@@ -109,6 +117,13 @@ export type HeaderActionsInput = {
   // it is edited in place, there is no listing to rate it in, and no repository
   // side an update of it could come from.
   isLocalMod: boolean;
+  // A mod waiting for review: it has no versions to move between, and its offer
+  // is the host's cached one, of the kind this names - null while there is
+  // none.
+  external: { offerKind: ExternalOffer['kind'] | null } | null;
+  // Whether the other member of the mod's family is installed, which an install
+  // here takes the place of.
+  familyMemberInstalled: boolean;
   // What this screen can do at all, from the callbacks its owner passed. What it
   // cannot do it is not handed at all, rather than handed disabled: every state
   // below that shows an action without running it is a wait that ends, and a
@@ -139,6 +154,8 @@ export function resolveHeaderActions(input: HeaderActionsInput): HeaderActions {
     offer,
     isDowngrade,
     isLocalMod,
+    external,
+    familyMemberInstalled,
     can,
     hasSource,
     flagged,
@@ -166,7 +183,13 @@ export function resolveHeaderActions(input: HeaderActionsInput): HeaderActions {
     // one action is putting it here.
     return {
       offer: null,
-      mod: can.install ? { kind: 'install', blockedBy: installBlock } : null,
+      mod: can.install
+        ? {
+            kind: 'install',
+            blockedBy: installBlock,
+            replacesFamilyMember: familyMemberInstalled,
+          }
+        : null,
       forkFromSource,
       installed: [],
       rate: false,
@@ -200,6 +223,7 @@ export function resolveHeaderActions(input: HeaderActionsInput): HeaderActions {
           offer.kind === 'standing' && shown.kind !== 'picked'
             ? offer.version
             : null,
+        external: external?.offerKind ?? null,
       };
     }
     // The way back, in place of the offer the refusal took away. It waits on a
@@ -242,15 +266,16 @@ export function resolveHeaderActions(input: HeaderActionsInput): HeaderActions {
         ? ['edit', 'fork', 'remove']
         : ['fork', 'remove'],
     rate: showingInstalledVersion && !isLocalMod,
-    review: showingInstalledVersion && !isLocalMod,
+    review: showingInstalledVersion && !isLocalMod && !external,
     nuked: nukedReason
       ? {
           reason: nukedReason,
           // A refused offer is one too: the version is named, and allowing
-          // updates leads to it.
+          // updates leads to it. An external mod's revision can carry an empty
+          // label, which is still an offer.
           restoredByUpdate:
             offer.kind !== 'none' &&
-            !!offer.version &&
+            offer.version !== null &&
             !offerFlagged &&
             !isLocalMod,
         }

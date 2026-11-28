@@ -52,7 +52,7 @@ pub enum Category {
     /// The operation was cancelled. Exit 9.
     Cancelled,
     // The classes below each carry their own `error.code` and their own exit
-    // code (10-16), so every wire `ErrorCode` is exit-distinguishable and
+    // code (10-17), so every wire `ErrorCode` is exit-distinguishable and
     // `Generic` (exit 1) is reserved for a CLI-side failure with no wire error
     // in hand.
     /// An update/install is already in flight; retry later. Exit 10.
@@ -69,6 +69,8 @@ pub enum Category {
     HotkeyCaptureUnavailable,
     /// Enabling a mod the mod catalog took off every machine. Exit 16.
     ModNuked,
+    /// An external mod's source is not the revision its catalog lists. Exit 17.
+    SourceHashMismatch,
 }
 
 impl Category {
@@ -100,6 +102,7 @@ impl Category {
             ErrorCode::Internal => Category::Internal,
             ErrorCode::HotkeyCaptureUnavailable => Category::HotkeyCaptureUnavailable,
             ErrorCode::ModNuked => Category::ModNuked,
+            ErrorCode::SourceHashMismatch => Category::SourceHashMismatch,
         }
     }
 
@@ -126,6 +129,7 @@ impl Category {
             Category::Internal => "INTERNAL",
             Category::HotkeyCaptureUnavailable => "HOTKEY_CAPTURE_UNAVAILABLE",
             Category::ModNuked => "MOD_NUKED",
+            Category::SourceHashMismatch => "SOURCE_HASH_MISMATCH",
         }
     }
 
@@ -157,6 +161,9 @@ impl Category {
             // Neither a retry nor a fix of the user's: the repository has to
             // clear the mod, or a newer version has to be installed.
             Category::ModNuked => 16,
+            // Not the repository being down: what it serves is not what the
+            // catalog published, and a retry fetches the same file.
+            Category::SourceHashMismatch => 17,
         }
     }
 }
@@ -486,6 +493,7 @@ mod tests {
                 15,
             ),
             (ErrorCode::ModNuked, "MOD_NUKED", 16),
+            (ErrorCode::SourceHashMismatch, "SOURCE_HASH_MISMATCH", 17),
         ];
         for (code, expected_code, expected_exit) in cases {
             let err = CliError::from_wire(WireError::new(code, "x"));

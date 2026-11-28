@@ -18,11 +18,18 @@ import {
 } from 'antd';
 import { forwardRef, type KeyboardEvent, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { type ContextMenuCheckItem, registerNativeContextMenuItems } from '@app/nativeContextMenu';
 import { testIdProps } from '@app/utils';
 
 type TextAreaProps = GetProps<typeof Input.TextArea>;
 type TextAreaRef = GetRef<typeof Input.TextArea>;
 type InputNumberRef = GetRef<typeof InputNumber>;
+
+// Check boxes the field adds to its context menu, below the edit commands. The
+// website's browser menu cannot take them, so it goes without.
+type InputWithContextMenuProps = InputProps & {
+  contextMenuItems?: ContextMenuCheckItem[];
+};
 
 /// #if VSCODE
 function useItems() {
@@ -71,22 +78,44 @@ function onClick(
   }
 }
 
-const InputWithContextMenuExtension = forwardRef<InputRef, InputProps>(
-  ({ children, ...rest }, ref) => {
-    const items = useItems();
+const InputWithContextMenuExtension = forwardRef<InputRef, InputWithContextMenuProps>(
+  ({ children, contextMenuItems, ...rest }, ref) => {
+    const editItems = useItems();
     const internalRef = useRef<InputRef>(null);
 
     useImperativeHandle(ref, () => internalRef.current || ({} as InputRef));
 
+    const items = useMemo(
+      () =>
+        contextMenuItems?.length
+          ? [
+              ...(editItems ?? []),
+              { type: 'divider' as const },
+              ...contextMenuItems.map(({ key, label }) => ({ key, label })),
+            ]
+          : editItems,
+      [editItems, contextMenuItems]
+    );
+
     const handleMenuClick = useCallback(
-      (info: { key: string }) => onClick(internalRef.current?.input || null, info.key),
-      []
+      (info: { key: string }) => {
+        const item = contextMenuItems?.find(({ key }) => key === info.key);
+        if (item) {
+          item.onClick();
+        } else {
+          onClick(internalRef.current?.input || null, info.key);
+        }
+      },
+      [contextMenuItems]
     );
 
     return (
       <Dropdown
         menu={{
           items,
+          selectedKeys: contextMenuItems
+            ?.filter(({ checked }) => checked)
+            .map(({ key }) => key),
           onClick: handleMenuClick,
         }}
         trigger={['contextMenu']}
@@ -169,7 +198,28 @@ const TextAreaWithContextMenuExtension = forwardRef<TextAreaRef, TextAreaProps>(
 TextAreaWithContextMenuExtension.displayName = 'TextAreaWithContextMenu';
 /// #endif
 
+declare const WEBPACK_IS_TAURI: boolean;
 declare const WEBPACK_IS_VSCODE: boolean;
+
+const InputWithNativeContextMenu = forwardRef<InputRef, InputWithContextMenuProps>(
+  ({ contextMenuItems, ...rest }, ref) => {
+    const internalRef = useRef<InputRef>(null);
+
+    useImperativeHandle(ref, () => internalRef.current || ({} as InputRef));
+
+    useEffect(() => {
+      const element = internalRef.current?.nativeElement;
+      if (!WEBPACK_IS_TAURI || !element || !contextMenuItems?.length) {
+        return;
+      }
+      return registerNativeContextMenuItems(element, contextMenuItems);
+    }, [contextMenuItems]);
+
+    return <Input ref={internalRef} {...rest} />;
+  }
+);
+
+InputWithNativeContextMenu.displayName = 'InputWithContextMenu';
 
 // The custom context menu relies on document.execCommand and the VSCode webview
 // host. The website has no such host, and the Tauri shell provides its own native
@@ -177,7 +227,7 @@ declare const WEBPACK_IS_VSCODE: boolean;
 const useNativeContextMenu = !WEBPACK_IS_VSCODE;
 
 const InputWithContextMenu = useNativeContextMenu
-  ? Input
+  ? InputWithNativeContextMenu
   : InputWithContextMenuExtension;
 const InputNumberWithContextMenu = useNativeContextMenu
   ? InputNumber

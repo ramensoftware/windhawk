@@ -58,12 +58,23 @@ const DiffHost = styled.div`
       min-width: 0;
     }
 
-    &:has(.cm-panels) {
+    // The surface across the bar, a side with no panel included, laid past its
+    // sides and over its shadow as the theme lays it for a panel.
+    &:has(.cm-panels)::before {
+      content: '';
+      position: absolute;
+      inset: 0 -2px;
+      z-index: 1;
       background-color: var(--source-surface, var(--whui-card-background-color));
     }
 
-    &[data-stuck]:has(.cm-panels) {
+    // Edged as in the source view, across a side with no panel as well.
+    &[data-stuck]:has(.cm-panels)::after {
+      content: '';
+      position: absolute;
+      inset: 0;
       box-shadow: var(--whui-stuck-shadow);
+      clip-path: inset(0 0 -12px 0);
     }
   }
 `;

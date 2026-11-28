@@ -15,7 +15,7 @@ import {
   type UserDataImportSummary,
   type UserDataManifest,
 } from '@app/webviewIPCMessages';
-import { getDisplayModId, isLocalModId, testIdProps } from '@app/utils';
+import { getDisplayModId, isExternalModId, isLocalModId, testIdProps } from '@app/utils';
 import {
   Alert,
   Badge,
@@ -298,11 +298,14 @@ export function ImportModal({ manifest, archive, onClose, onImported }: Props) {
   // What network the import will use, derived from the selection (rather than an
   // opaque toggle). Source is fetched for any selected reference-only repository mod
   // (no embedded source); precompiled binaries are downloaded for repository mods
-  // unless "Compile mods locally" is on. Local mods embed their source and always
-  // compile locally, so they never need the network.
+  // unless "Compile mods locally" is on. Local and external mods embed their source
+  // and always compile locally, so they never need the network.
   const network = useMemo(() => {
     const selectedRepoMods = manifest.mods.filter(
-      (mod) => !mod.isLocal && state.perMod[mod.modId]?.included
+      (mod) =>
+        !mod.isLocal &&
+        !isExternalModId(mod.modId) &&
+        state.perMod[mod.modId]?.included
     );
     return {
       needsSource: selectedRepoMods.some((mod) => !mod.hasSource),
@@ -768,11 +771,16 @@ function OutcomeItems({
                       getDisplayModId(item.outcome.modId)}
                   </span>
                   {/* A name says nothing about where the mod came from, so the tag
-                      keeps a local mod distinguishable from a same-named
-                      repository one, like the selection list does. */}
+                      keeps a local or external mod distinguishable from a
+                      same-named repository one, like the selection list does. */}
                   {isLocalModId(item.outcome.modId) && (
-                    <Tag color="blue" style={{ marginLeft: 8 }}>
+                    <Tag color="blue" style={{ marginInlineStart: 8 }}>
                       {t('settings.userData.local')}
+                    </Tag>
+                  )}
+                  {isExternalModId(item.outcome.modId) && (
+                    <Tag color="orange" style={{ marginInlineStart: 8 }}>
+                      {t('settings.userData.external')}
                     </Tag>
                   )}
                 </>

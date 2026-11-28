@@ -1,0 +1,8 @@
+{
+  "command": "setRunAtStartup",
+  "type": "reply",
+  "data": {
+    "enabled": true,
+    "succeeded": true
+  }
+}

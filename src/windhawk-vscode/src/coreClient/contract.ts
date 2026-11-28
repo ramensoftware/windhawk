@@ -92,6 +92,14 @@ export type AppSettings = {
 	modTasksDialogDelay: number;
 	safeMode: boolean;
 	loggingVerbosity: number;
+	// Whether external mods - submissions waiting for review, which nobody has
+	// reviewed - are listed and can be installed. Turning it on is refused
+	// while externalModsUnavailable.
+	showExternalMods: boolean;
+	// Whether the option is withheld on this machine: made unavailable by the mod
+	// catalog, not offered by hand (ExternalModsOptionAvailable), and off.
+	// Read-only: applyAppSettings takes no value for it.
+	externalModsUnavailable: boolean;
 	engine: {
 		loggingVerbosity: number;
 		include: string[];
@@ -210,6 +218,8 @@ export type AppUISettings = {
 	updateIsAvailable: boolean;
 	updateIsAvailableBleedingEdge: boolean;
 	safeMode: boolean;
+	// AppSettings.showExternalMods.
+	showExternalMods: boolean;
 };
 
 // One mod's entry in the repository catalog JSON.
@@ -222,12 +232,27 @@ export type CatalogEntry = {
 	metadataEnglish?: ModMetadata;
 	details: RepositoryDetails;
 	featured?: boolean;
+	// An external entry's (keyed `external@<id>`) commit-pinned source URL and
+	// revision hash, which the core fetches and verifies itself.
+	source?: { url: string; sha256: string };
+	// An external entry's pull request.
+	pullRequest?: string;
 };
 
-// The repository catalog (catalogs/<language>.json / catalog.json).
+// The repository catalog (catalogs/<language>.json / catalog.json), with the
+// external catalog merged in under `external@<id>` keys when the core fetched
+// it: while the option is on, or while an external mod is installed. An id the
+// regular catalog lists is not merged.
 export type Catalog = {
-	app: { version?: string; versionBleedingEdge?: string };
+	app: {
+		version?: string;
+		versionBleedingEdge?: string;
+		externalModsUnavailable?: boolean;
+	};
 	mods: Record<string, CatalogEntry>;
+	// Present when the external catalog was fetched: whether it loaded, and why
+	// it did not.
+	externalCatalog?: { loaded: boolean; error?: string };
 };
 
 // One entry of a mod's versions.json, normalized for consumers (isPreRelease is
@@ -546,7 +571,19 @@ export type InstalledModListEntry = {
 	// refused - which is what tells that state from a mod that is up to date.
 	latestVersion: string | null;
 	userRating: number;
+	// An external mod's installed revision: the SHA-256 of its stored source.
+	// Absent for every other mod.
+	sourceSha256?: string;
+	// The offer the last catalog sync cached for an external mod, in place of
+	// latestVersion, which is always null for one (the webview contract's
+	// externalUpdateOffer is the rule over it). Absent when there is none, and
+	// for every other mod.
+	externalOffer?: ExternalOffer;
 };
+
+export type ExternalOffer =
+	| { kind: 'revision'; version: string; sha256: string }
+	| { kind: 'catalog'; version: string };
 
 export type ListInstalledModsResult = {
 	mods: Record<string, InstalledModListEntry>;
@@ -560,8 +597,9 @@ export type ListInstalledModsResult = {
 // the repository folder URL for precompiled downloads is core-internal
 // knowledge (the front-ends no longer know repository URLs).
 export type CoreInstallModInput = {
-	// Storage id under which the mod is persisted: the bare repo id, or
-	// local@<id> for locally-authored mods (file installs, editor mods).
+	// Storage id under which the mod is persisted: the bare repo id,
+	// local@<id> for locally-authored mods (file installs, editor mods), or
+	// external@<id> for a submission waiting for review.
 	storageId: string;
 	// Mod source code, CRLF-normalized by the caller.
 	source: string;
@@ -576,17 +614,21 @@ export type CoreInstallModInput = {
 	loggingEnabled?: boolean;
 	// The compile-vs-download decision, made by the caller: the GUI uses its
 	// cached alwaysCompileModsLocally setting, the CLI combines a fresh
-	// settings read with its --file / --no-precompiled flags.
+	// settings read with its --file / --no-precompiled flags. Always true for
+	// an external@ mod, which no repository builds; the core refuses false.
 	compileLocally: boolean;
 	// false for local@ mods, which are not tracked in the user profile.
 	trackInProfile: boolean;
 	// Editor compile only: precompiled-headers folder passed through to the
 	// compiler.
 	pchFolder?: string;
-	// Editor compile only: when the mod id was renamed in the source, the
-	// previous storage id whose config is moved to storageId (after the
-	// compile succeeds) and whose source file is deleted (after the new
-	// source is written).
+	// The previous storage id whose config and source are moved to storageId
+	// once the compile succeeds, and its writable data with them, best effort.
+	// A failure after the move leaves the mod installed under storageId with
+	// the build it had. Two uses: the editor's compile of a
+	// mod whose id was renamed in the source, and the switch within a family,
+	// `x` and `external@x`, where the moved Nuked is dropped and the old id's
+	// profile entry deleted.
 	renameFromStorageId?: string;
 };
 
@@ -789,9 +831,10 @@ export interface WindhawkCore {
 	// Language-specific catalog with default-catalog fallback on 404.
 	fetchCatalog(language: string): Promise<Catalog>;
 
-	// Mod source at an optional version, CRLF-normalized. 404 rejects with
-	// ModNotInRepoError; other failures with RepoUnreachableError.
-	fetchRepoModSource(modId: string, version?: string): Promise<string>;
+	// Mod source at an optional version, or an external mod's at an optional
+	// revision, CRLF-normalized. 404, or an entry listing another revision,
+	// rejects with ModNotInRepoError; other failures with RepoUnreachableError.
+	fetchRepoModSource(modId: string, version?: string, revision?: string): Promise<string>;
 
 	// Parsed versions.json. Same error mapping as fetchRepoModSource.
 	fetchModVersions(modId: string): Promise<ModVersionInfo[]>;

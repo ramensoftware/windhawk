@@ -98,7 +98,8 @@ windows-sys = { workspace = true, features = [
     # (Win32_UI_Controls), then sets it with WM_SETICON (Win32_UI_WindowsAndMessaging,
     # which also backs the fatal-startup message box and, in the broker process,
     # the PeekMessageW/PostThreadMessageW/GetMessageW that take the startup
-    # hourglass back off the pointer - broker/serve.rs).
+    # hourglass back off the pointer - broker/serve.rs). extension/exports.rs looks
+    # up ntdll's RtlDllShutdownInProgress through GetModuleHandleW/GetProcAddress.
     "Win32_System_LibraryLoader",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
@@ -116,6 +117,7 @@ windows-sys = { workspace = true, features = [
     # The broker process writes its pre-handshake failures through
     # OutputDebugStringW (Win32_System_Diagnostics_Debug): it has no console, no
     # window, and no channel yet, and the log pane already captures that stream.
+    # extension/page.rs writes there what went wrong in an extension's script.
     "Win32_System_Diagnostics_Debug",
 ] }
 # shell.rs disables a few WebView2 browser shortcuts (show downloads, print, reload,
@@ -126,6 +128,8 @@ windows-sys = { workspace = true, features = [
 # grants the app's own pages the clipboard permission on the core object's
 # PermissionRequested event (a hosted WebView2 asks the host app, and a request nobody
 # answers becomes its own dialog) - all reached through Tauri's `with_webview`.
+# extension/page.rs runs the extensions' scripts the same way, through
+# ExecuteScriptWithResult, which reports what kept one from compiling.
 # webview2-com is already in the tauri transitive
 # tree (no new license/advisory); this promotes it to a direct edge so the ICoreWebView2*
 # types and the event-handler wrappers are nameable. windows-core (the same version
@@ -155,9 +159,14 @@ log = { workspace = true }
 # whose RunEx hands the broker its channel through a BSTR VARIANT parameter
 # (Win32_System_Variant, which the generated bindings gate behind Win32_System_Ole
 # as well). That rung is what keeps the everyday launch free of a UAC prompt.
+# A portable copy's run-at-startup shortcut (startup.rs) is read and written
+# through IShellLinkW and IPersistFile in the Startup folder SHGetKnownFolderPath
+# names; the link's GetPath is generated only with Win32_Storage_FileSystem, for
+# the WIN32_FIND_DATAW it takes.
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_System_TaskScheduler",

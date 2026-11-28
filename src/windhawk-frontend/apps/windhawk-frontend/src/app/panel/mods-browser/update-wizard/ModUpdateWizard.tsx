@@ -138,7 +138,19 @@ export function ModUpdateWizard({
   const [mods] = useState(modsProp);
 
   const modIds = useMemo(() => mods.map((mod) => mod.modId), [mods]);
-  const { sources, retry, loadInstalledSource } = useModUpdateSources(modIds);
+  const revisions = useMemo(
+    () =>
+      Object.fromEntries(
+        mods.flatMap(({ modId, revision }): [string, string][] =>
+          revision ? [[modId, revision]] : []
+        )
+      ),
+    [mods]
+  );
+  const { sources, retry, loadInstalledSource } = useModUpdateSources(
+    modIds,
+    revisions
+  );
 
   const [selected, setSelected] = useState<Set<string>>(() => new Set(modIds));
   const [phase, setPhase] = useState<Phase>('select');

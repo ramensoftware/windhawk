@@ -83,6 +83,13 @@ fn details_entry(entry: &Value) -> UpdateInstalledModsDetailsEntry {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             user_rating: entry.get("userRating").and_then(Value::as_i64).unwrap_or(0),
+            source_sha256: entry
+                .get("sourceSha256")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            external_offer: entry
+                .get("externalOffer")
+                .and_then(|offer| serde_json::from_value(offer.clone()).ok()),
         },
         installed_version: entry
             .get("metadata")

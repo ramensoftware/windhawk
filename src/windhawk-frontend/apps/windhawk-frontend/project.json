@@ -32,6 +32,10 @@
     "serve-e2e": {
       "continuous": true,
       "command": "webpack-cli serve --port={args.port}",
+      "readyWhen": {
+        "url": "http://localhost:{options.port ?? 4201}",
+        "timeout": 180000
+      },
       "options": {
         "args": "--port=4201",
         "cwd": "apps/windhawk-frontend",

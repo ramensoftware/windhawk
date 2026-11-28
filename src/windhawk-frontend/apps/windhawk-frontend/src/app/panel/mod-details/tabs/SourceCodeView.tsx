@@ -46,8 +46,17 @@ const SourceHost = styled.div`
     z-index: 1;
   }
 
-  .cm-source-panels[data-stuck] .cm-panels {
+  // Edged along the bottom only, like the settings' toolbar that spans the
+  // card. The shadow is cut off at the sides, and cast from under the surface
+  // the theme lays past them, which covers what the cut leaves in the pixel
+  // an edge falls inside.
+  .cm-source-panels[data-stuck] .cm-panels::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -2;
     box-shadow: var(--whui-stuck-shadow);
+    clip-path: inset(0 0 -12px 0);
   }
 `;
 

@@ -176,6 +176,10 @@ pub struct UserDataManifest {
 pub struct ManifestModEntry {
     pub mod_id: String,
     pub is_local: bool,
+    /// An external mod (`external@<id>`), which the archive always carries the
+    /// source of, as for a local one.
+    #[serde(default)]
+    pub is_external: bool,
     pub version: String,
     pub name: Option<String>,
     pub has_source: bool,

@@ -16,13 +16,27 @@ namespace {
 constexpr WCHAR kModIdParam[] = L"-windhawk-tool-mod";
 constexpr WCHAR kLegacyModIdParam[] = L"-tool-mod";
 
+// The marker windhawk_tool_mod.h defines in a mod's export table.
+constexpr char kToolModMarkerName[] = "InternalWhToolModMarker";
+
 // The exports which mark a mod as a tool mod: the marker windhawk_tool_mod.h
 // defines, and the mangled name of BOOL WhTool_ModInit(), which only the older
 // implementation requires a mod to have.
 constexpr std::string_view kToolModMarkerNames[] = {
-    "InternalWhToolModMarker",
+    kToolModMarkerName,
     "_Z14WhTool_ModInitv",
 };
+
+// The older implementation's single-instance check: a mutex named by this
+// prefix and the mod id, which the mod's process holds until it exits. The
+// check gives up at once, so a host launched while the mod's previous process
+// is still ending takes that one for a second instance.
+constexpr WCHAR kLegacyInstanceMutexPrefix[] = L"windhawk-tool-mod_";
+
+// How long the check is retried for. A host launched beside a previous one
+// which keeps running, as on a settings change, gives up once it runs out.
+constexpr ULONGLONG kLegacyInstanceWaitTimeoutMs = 3000;
+constexpr DWORD kLegacyInstanceWaitIntervalMs = 100;
 
 std::filesystem::path GetCurrentProcessFileName() {
     return std::filesystem::path(wil::GetModuleFileName<std::wstring>())
@@ -314,6 +328,78 @@ void LaunchHostInOwnSession(PCWSTR modId,
     }
 }
 
+bool IsHostedModInstanceMutexName(PCWSTR name) {
+    PCWSTR modId = ToolModProcess::GetHostedModId();
+    if (!name || !modId) {
+        return false;
+    }
+
+    constexpr size_t kPrefixLength = std::size(kLegacyInstanceMutexPrefix) - 1;
+    return wcsncmp(name, kLegacyInstanceMutexPrefix, kPrefixLength) == 0 &&
+           wcscmp(name + kPrefixLength, modId) == 0;
+}
+
+// Invoked from the mod's frames, which aren't prepared for an exception to
+// unwind through them, so nothing may escape.
+HANDLE WINAPI
+LegacyToolModCreateMutexWHook(LPSECURITY_ATTRIBUTES lpMutexAttributes,
+                              BOOL bInitialOwner,
+                              LPCWSTR lpName) noexcept {
+    if (!IsHostedModInstanceMutexName(lpName)) {
+        return CreateMutexW(lpMutexAttributes, bInitialOwner, lpName);
+    }
+
+    ULONGLONG start = GetTickCount64();
+    for (bool waited = false;; waited = true) {
+        HANDLE mutex = CreateMutexW(lpMutexAttributes, bInitialOwner, lpName);
+        DWORD error = GetLastError();
+
+        // One created at another elevation level can't be opened, and is as
+        // much a previous process as one which can.
+        bool previousProcessRunning = mutex ? error == ERROR_ALREADY_EXISTS
+                                            : error == ERROR_ACCESS_DENIED;
+        ULONGLONG elapsed = GetTickCount64() - start;
+
+        if (!previousProcessRunning ||
+            elapsed >= kLegacyInstanceWaitTimeoutMs) {
+            try {
+                if (waited && previousProcessRunning) {
+                    VERBOSE(
+                        L"A previous process of %s is still running after "
+                        L"%llu ms",
+                        ToolModProcess::GetHostedModId(), elapsed);
+                } else if (waited) {
+                    VERBOSE(L"A previous process of %s exited after %llu ms",
+                            ToolModProcess::GetHostedModId(), elapsed);
+                }
+            } catch (...) {
+                // Logging is all that can throw, and failing to log mustn't
+                // cost the caller the mutex.
+            }
+
+            SetLastError(error);
+            return mutex;
+        }
+
+        // A handle held across the wait would keep the mutex alive past the
+        // previous process.
+        if (mutex) {
+            CloseHandle(mutex);
+        }
+
+        Sleep(kLegacyInstanceWaitIntervalMs);
+    }
+}
+
+void SetImportPtr(void** importPtr, void* value) {
+    DWORD oldProtect;
+    THROW_IF_WIN32_BOOL_FALSE(VirtualProtect(importPtr, sizeof(*importPtr),
+                                             PAGE_READWRITE, &oldProtect));
+    *importPtr = value;
+    THROW_IF_WIN32_BOOL_FALSE(
+        VirtualProtect(importPtr, sizeof(*importPtr), oldProtect, &oldProtect));
+}
+
 }  // namespace
 
 namespace ToolModProcess {
@@ -344,6 +430,49 @@ bool IsAppProcess() {
 
 bool DoesLibraryExportToolModMarker(const std::filesystem::path& libraryPath) {
     return Functions::DoesFileExportAnyName(libraryPath, kToolModMarkerNames);
+}
+
+LegacyModInstanceCheckPatch::LegacyModInstanceCheckPatch(HMODULE modModule,
+                                                         PCWSTR modName) {
+    PCWSTR hostedModId = GetHostedModId();
+    if (!hostedModId || wcscmp(hostedModId, modName) != 0 ||
+        GetProcAddress(modModule, kToolModMarkerName)) {
+        return;
+    }
+
+    void** createMutexWPtr =
+        Functions::FindImportPtr(modModule, "kernel32.dll", "CreateMutexW");
+    if (!createMutexWPtr) {
+        VERBOSE(L"Legacy tool mod %s doesn't import CreateMutexW", modName);
+        return;
+    }
+
+    decltype(&CreateMutexW) hook = LegacyToolModCreateMutexWHook;
+    void* original = *createMutexWPtr;
+
+    try {
+        SetImportPtr(createMutexWPtr, reinterpret_cast<void*>(hook));
+    } catch (const std::exception& e) {
+        LOG(L"Patching the instance check of legacy tool mod %s failed: %S",
+            modName, e.what());
+        return;
+    }
+
+    m_createMutexWPtr = createMutexWPtr;
+    m_originalCreateMutexW = original;
+}
+
+LegacyModInstanceCheckPatch::~LegacyModInstanceCheckPatch() {
+    if (!m_createMutexWPtr) {
+        return;
+    }
+
+    try {
+        SetImportPtr(m_createMutexWPtr, m_originalCreateMutexW);
+    } catch (const std::exception& e) {
+        LOG(L"Restoring the instance check of a legacy tool mod failed: %S",
+            e.what());
+    }
 }
 
 std::vector<HostSession> GetHostSessions() {

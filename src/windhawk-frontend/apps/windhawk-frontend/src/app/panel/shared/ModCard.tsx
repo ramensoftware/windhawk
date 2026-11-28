@@ -9,7 +9,7 @@ import { formatCompactCount } from '@app/utils';
 import { type ModMetadata, type RepositoryDetails } from '@app/webviewIPCMessages';
 import ButtonLink from './ButtonLink';
 import ModReviewsPopover from './reviews/ModReviewsPopover';
-import LocalModIcon from './LocalModIcon';
+import { ExternalModIcon, LocalModIcon } from './ModKindIcon';
 import ModMetadataLine from './ModMetadataLine';
 import { catalogNukedReason } from './nukedMod';
 import NukedReason from './NukedReason';
@@ -127,15 +127,34 @@ const ModCardTitle = styled(EllipsisText)`
   flex: 1;
 `;
 
-// Used to prevent from the title to overlap with the ribbon.
+// antd's ribbon: its font size, its inline padding, and how far it overhangs
+// the card's edge.
+const RIBBON_FONT_SIZE = 14;
+const RIBBON_PADDING = 8;
+const RIBBON_OVERHANG = 8;
+const CARD_BORDER = 1;
+
+// The ribbon lies over the card, out of the title line's flow, so the line ends
+// in a hidden copy of it that keeps the title and its icons clear of it. antd's
+// ribbon styles reach only the ribbon itself, so the copy restates what sizes
+// it, and runs on across the card's padding and border to end where the ribbon
+// does.
 const ModCardTitleRibbonContent = styled.span`
-  position: static;
-  margin-inline-end: -16px;
+  flex: none;
+  margin-inline-start: 8px;
+  margin-inline-end: -${CARD_BODY_PADDING + CARD_BORDER + RIBBON_OVERHANG}px;
+  padding: 0 ${RIBBON_PADDING}px;
+  font-size: ${RIBBON_FONT_SIZE}px;
   font-weight: normal;
+  white-space: nowrap;
   visibility: hidden;
 `;
 
 const ModLocalIcon = styled(LocalModIcon)`
+  margin-inline-start: 4px;
+`;
+
+const ModExternalIcon = styled(ExternalModIcon)`
   margin-inline-start: 4px;
 `;
 
@@ -169,6 +188,17 @@ const ModRate = styled(Rate)`
 // opens.
 const StatSegment = styled.span`
   white-space: nowrap;
+`;
+
+// A segment as antd's small text button: the inline padding narrowed so the
+// hover stops short of the divider, and taken back with the border by a margin,
+// so the segment sits where it would as plain text. Doubled to outrank antd's
+// .ant-btn-sm.
+const ReviewsCountButton = styled(Button)`
+  && {
+    padding-inline: 3px;
+    margin-inline: -4px;
+  }
 `;
 
 const RatingBreakdownTooltip = styled.div`
@@ -251,9 +281,15 @@ interface Props {
   ribbonText?: string;
   title: string;
   isLocal?: boolean;
+  // A mod waiting for review, which nobody has reviewed: marked as such, and
+  // with no reviews to open.
+  isExternal?: boolean;
   description?: string;
   modMetadata?: ModMetadata;
   repositoryDetails?: RepositoryDetails;
+  // The revision an external entry lists, which its flag is read for in place
+  // of the version: two revisions can carry one version label.
+  listedRevision?: string;
   buttons: ModCardButton[];
   switch?: {
     title?: React.ReactNode;
@@ -287,13 +323,14 @@ function ModCard(props: Props) {
     rating: props.repositoryDetails.rating,
     ratingBreakdown: props.repositoryDetails.ratingBreakdown,
   } : null;
+  const reviews = stats?.reviews;
 
   // An entry that flags the version it lists says so on the ribbon, over
   // whatever else it would say: that version cannot be installed or updated to,
   // which outweighs the mod's state on the machine.
   const nukedReason = catalogNukedReason(
     props.repositoryDetails,
-    props.modMetadata?.version
+    props.isExternal ? props.listedRevision : props.modMetadata?.version
   );
   const ribbonText = nukedReason ? t('mod.nuked.badge') : props.ribbonText;
 
@@ -335,6 +372,34 @@ function ModCard(props: Props) {
           );
         })}
       </RatingBreakdownTooltip>
+    );
+  };
+
+  // Where there are reviews, the count opens them, as the popover's "Show more"
+  // does.
+  const renderReviewsCount = (count: number, openModal: () => void) => {
+    const segment = (
+      <StatSegment data-testid="mod-card-reviews">
+        <FontAwesomeIcon icon={faComment} /> {formatCompactCount(count)}
+      </StatSegment>
+    );
+
+    if (count === 0) {
+      return segment;
+    }
+
+    return (
+      <ReviewsCountButton
+        type="text"
+        size="small"
+        aria-label={t('mod.reviews', {
+          count,
+          formattedCount: count.toLocaleString(),
+        })}
+        onClick={openModal}
+      >
+        {segment}
+      </ReviewsCountButton>
     );
   };
 
@@ -386,9 +451,16 @@ function ModCard(props: Props) {
                       <ModLocalIcon aria-label={t('mod.editedLocally')} />
                     </Tooltip>
                   )}
+                  {props.isExternal && (
+                    <Tooltip title={t('mod.external')} placement="bottom">
+                      <ModExternalIcon
+                        data-testid="mod-card-external"
+                        aria-label={t('mod.external')}
+                      />
+                    </Tooltip>
+                  )}
                   {ribbonText && (
-                    // Used to prevent from the title to overlap with the ribbon.
-                    <ModCardTitleRibbonContent className="ant-ribbon">
+                    <ModCardTitleRibbonContent>
                       {ribbonText}
                     </ModCardTitleRibbonContent>
                   )}
@@ -486,17 +558,14 @@ function ModCard(props: Props) {
             )}
             {stats && (
               <div>
-                {stats.reviews !== undefined && (
+                {reviews !== undefined && !props.isExternal && (
                   <>
                     <ModReviewsPopover
                       modId={props.modId}
                       modName={props.title}
-                      reviews={stats.reviews}
+                      reviews={reviews}
                     >
-                      <StatSegment data-testid="mod-card-reviews">
-                        <FontAwesomeIcon icon={faComment} />{' '}
-                        {formatCompactCount(stats.reviews)}
-                      </StatSegment>
+                      {(openModal) => renderReviewsCount(reviews, openModal)}
                     </ModReviewsPopover>
                     <Divider orientation="vertical" />
                   </>

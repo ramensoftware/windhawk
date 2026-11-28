@@ -108,6 +108,26 @@ bool IsAppProcess();
 // the file as data, so nothing in it runs.
 bool DoesLibraryExportToolModMarker(const std::filesystem::path& libraryPath);
 
+// While alive, has the single-instance check of the mod this process hosts
+// wait for a previous process of the mod to exit instead of giving up at once,
+// when it's a legacy tool mod, one without the marker windhawk_tool_mod.h
+// defines. The check runs in the mod's Wh_ModInit. A patch which fails is
+// logged and leaves the mod as it is.
+class LegacyModInstanceCheckPatch {
+   public:
+    LegacyModInstanceCheckPatch(HMODULE modModule, PCWSTR modName);
+    ~LegacyModInstanceCheckPatch();
+
+    LegacyModInstanceCheckPatch(const LegacyModInstanceCheckPatch&) = delete;
+    LegacyModInstanceCheckPatch& operator=(const LegacyModInstanceCheckPatch&) =
+        delete;
+
+   private:
+    // Null when nothing was patched.
+    void** m_createMutexWPtr = nullptr;
+    void* m_originalCreateMutexW = nullptr;
+};
+
 // A session hosts are launched on, and the user whose configuration of a mod
 // decides whether the mod gets a host there.
 struct HostSession {

@@ -19,6 +19,7 @@ import {
 	ImportUserDataResult,
 	InitialSettings,
 	InstallModResult,
+	InstalledModListEntry,
 	MAX_ARCHIVE_BYTES,
 	ModConfig,
 	ModMetadata,
@@ -27,12 +28,15 @@ import {
 } from './coreClient';
 import { vsCodeLogger } from './extensionLogger';
 import { WindhawkLogOutput } from './logOutputChannel';
+import { characterColumn, findSourceLocations, renameStdinLocations } from './utils/compilerOutput';
 import { currentUserFromCoreInfo, userSidFromEnv } from './utils/currentUser';
 import EditorWorkspaceUtils from './utils/editorWorkspaceUtils';
 import { generatePchHeader } from './utils/pchHeader';
 import * as webviewIPC from './webviewIPC';
 import {
+	EXTERNAL_MOD_PREFIX,
 	WEBVIEW_IPC_CONTRACT_VERSION,
+	isExternalModId,
 	CancelCompileModData,
 	CancelInstallModData,
 	CurrentUser,
@@ -110,6 +114,10 @@ const rawWindhawkVersion: string | null =
 let windhawkLogOutput: WindhawkLogOutput | null = null;
 let windhawkCompilerOutput: vscode.OutputChannel | null = null;
 
+// The compiler-output channel's own language, so that its links can be provided
+// for it alone.
+const compilerOutputLanguageId = 'windhawk-compiler-output';
+
 export function activate(context: vscode.ExtensionContext) {
 	if (!config.debug.disableEnvVarCheck && !process.env['WINDHAWK_UI_PATH']) {
 		vscode.window.showErrorMessage('Windhawk: Unsupported environment, perhaps VSCode was launched directly');
@@ -120,7 +128,7 @@ export function activate(context: vscode.ExtensionContext) {
 		i18n.init(context.extensionPath);
 
 		windhawkLogOutput = new WindhawkLogOutput(path.join(context.extensionPath, 'files', 'DbgViewMini.exe'));
-		windhawkCompilerOutput = vscode.window.createOutputChannel('Windhawk Compiler');
+		windhawkCompilerOutput = vscode.window.createOutputChannel('Windhawk Compiler', compilerOutputLanguageId);
 
 		// The log output holds a spawned DbgViewMini.exe, which Windows keeps
 		// running after the extension host exits unless it's killed on teardown.
@@ -144,6 +152,13 @@ export function activate(context: vscode.ExtensionContext) {
 		};
 
 		const sidebarWebviewViewProvider = new WindhawkViewProvider(context.extensionUri, context.extensionPath, utils);
+
+		context.subscriptions.push(
+			vscode.languages.registerDocumentLinkProvider({ language: compilerOutputLanguageId }, {
+				provideDocumentLinks: document => provideCompilerOutputLinks(document, utils.editorWorkspace),
+				resolveDocumentLink: resolveCompilerOutputLink
+			})
+		);
 
 		context.subscriptions.push(
 			vscode.window.registerWebviewViewProvider(WindhawkViewProvider.viewType, sidebarWebviewViewProvider, {
@@ -466,7 +481,8 @@ class WindhawkPanel {
 			),
 			updateIsAvailable,
 			updateIsAvailableBleedingEdge,
-			safeMode: appSettings.safeMode
+			safeMode: appSettings.safeMode,
+			showExternalMods: appSettings.showExternalMods
 		};
 	}
 
@@ -538,7 +554,8 @@ class WindhawkPanel {
 					// mod, and the profile write behind this message is the only
 					// news of it.
 					nuked: entry.config?.nuked ?? '',
-					userRating: entry.userRating
+					userRating: entry.userRating,
+					...externalModFields(entry)
 				};
 			}
 
@@ -570,7 +587,8 @@ class WindhawkPanel {
 			});
 			return {
 				latestVersion: entry.latestVersion,
-				userRating: entry.userRating
+				userRating: entry.userRating,
+				...externalModFields(entry)
 			};
 		} catch (e) {
 			reportException(e);
@@ -658,9 +676,12 @@ class WindhawkPanel {
 		getFeaturedMods: async message => {
 			let featuredMods: GetFeaturedModsReplyData['featuredMods'] = null;
 			try {
-				const repositoryMods = await this._fetchRepositoryMods(this._language);
+				const { mods: repositoryMods } = await this._fetchRepositoryMods(this._language);
+				// The core drops `featured` from an external entry; nothing unreviewed
+				// is featured whatever the document says.
 				featuredMods = Object.fromEntries(
-					Object.entries(repositoryMods).filter(([k, v]) => v.featured));
+					Object.entries(repositoryMods).filter(
+						([k, v]) => v.featured && !isExternalModId(k)));
 			} catch (e) {
 				reportException(e);
 			}
@@ -671,8 +692,13 @@ class WindhawkPanel {
 		},
 		getRepositoryMods: async message => {
 			let mods: GetRepositoryModsReplyData['mods'] = null;
+			let externalCatalogError: string | undefined;
 			try {
-				const repositoryMods = await this._fetchRepositoryMods(this._language);
+				const { mods: repositoryMods, externalCatalog } =
+					await this._fetchRepositoryMods(this._language);
+				if (externalCatalog && !externalCatalog.loaded) {
+					externalCatalogError = externalCatalog.error ?? 'The external catalog did not load';
+				}
 
 				mods = {};
 				for (const [modId, value] of Object.entries(repositoryMods)) {
@@ -704,8 +730,10 @@ class WindhawkPanel {
 							// and the screen reading it would otherwise work the
 							// update answer out against the CATALOG's version, a
 							// different cache of the same fact, so one mod could
-							// read two ways at once.
-							latestVersion: entry.latestVersion
+							// read two ways at once. An external mod's terms are
+							// its revision and the offer cached for it.
+							latestVersion: entry.latestVersion,
+							...externalModFields(entry)
 						};
 					}
 				}
@@ -714,7 +742,8 @@ class WindhawkPanel {
 			}
 
 			webviewIPC.getRepositoryModsReply(this._webview, message.messageId, {
-				mods
+				mods,
+				...(externalCatalogError !== undefined && { externalCatalogError })
 			});
 		},
 		getModSourceData: async message => {
@@ -756,9 +785,10 @@ class WindhawkPanel {
 			let metadata: ModMetadata | null = null;
 			let readme: string | null = null;
 			let initialSettings: InitialSettings | null = null;
+			let error: WireError | undefined;
 			try {
 				// CRLF normalization happens inside the core.
-				source = await this._utils.core.fetchRepoModSource(data.modId, data.version);
+				source = await this._utils.core.fetchRepoModSource(data.modId, data.version, data.revision);
 				if (source) {
 					const parsed = await this._utils.core.parseModSource(source, this._language);
 					reportModSourceParseErrors(parsed);
@@ -766,6 +796,10 @@ class WindhawkPanel {
 				}
 			} catch (e) {
 				reportException(e);
+				error = {
+					code: e instanceof CoreDllError ? e.code : 'INTERNAL',
+					message: e instanceof Error ? e.message : String(e),
+				};
 			}
 
 			webviewIPC.getRepositoryModSourceDataReply(this._webview, message.messageId, {
@@ -776,18 +810,23 @@ class WindhawkPanel {
 					metadata,
 					readme,
 					initialSettings
-				}
+				},
+				...(error && { error })
 			});
 		},
 		getModVersions: async message => {
 			const data: GetModVersionsData = message.data;
 			const { modId } = data;
 
+			// An external mod has no versions to choose from, and the core refuses
+			// to list them.
 			let versions: GetModVersionsReplyData['versions'] = [];
-			try {
-				versions = await this._utils.core.fetchModVersions(modId);
-			} catch (e) {
-				reportException(e);
+			if (!isExternalModId(modId)) {
+				try {
+					versions = await this._utils.core.fetchModVersions(modId);
+				} catch (e) {
+					reportException(e);
+				}
 			}
 
 			webviewIPC.getModVersionsReply(this._webview, message.messageId, {
@@ -1053,11 +1092,23 @@ class WindhawkPanel {
 				const modId = data.modId;
 				const modSource = data.modSource;
 
+				// A submission is stored under external@<id> and declares the bare
+				// <id>. Any other id, local@ included, has to match exactly.
+				const declaredId = isExternalModId(modId)
+					? modId.slice(EXTERNAL_MOD_PREFIX.length)
+					: modId;
 				const metadata = await extractMetadataOrThrow(this._utils.core, modSource, this._language);
 				if (!metadata.id) {
 					throw new Error('Mod id must be specified in the source code');
-				} else if (metadata.id !== modId) {
+				} else if (metadata.id !== declaredId) {
 					throw new Error('Mod id specified in the source code doesn\'t match');
+				}
+
+				// The webview can name the other member of the mod's family and
+				// nothing else, so it cannot drive any other rename through this.
+				const replacesModId = data.replacesModId;
+				if (replacesModId !== undefined && !isSameFamily(replacesModId, modId)) {
+					throw new Error(`Mod ${replacesModId} is not of the family of ${modId}`);
 				}
 
 				const op = this._utils.core.installMod({
@@ -1066,8 +1117,10 @@ class WindhawkPanel {
 					metadata,
 					disabled: data.disabled,
 					loggingEnabled: data.loggingEnabled,
-					compileLocally: this._alwaysCompileModsLocally,
+					// No repository builds a submission.
+					compileLocally: isExternalModId(modId) || this._alwaysCompileModsLocally,
 					trackInProfile: true,
+					renameFromStorageId: replacesModId,
 				});
 
 				// Track the operation for the duration of the install so
@@ -1144,7 +1197,7 @@ class WindhawkPanel {
 				const metadata = await extractMetadataOrThrow(this._utils.core, modSource, this._language);
 				if (!metadata.id) {
 					throw new Error('Mod id must be specified in the source code');
-				} else if (metadata.id !== modId.replace(/^local@/, '')) {
+				} else if (metadata.id !== bareModId(modId)) {
 					throw new Error('Mod id specified in the source code doesn\'t match');
 				}
 
@@ -1324,7 +1377,7 @@ class WindhawkPanel {
 				const metadata = await extractMetadataOrThrow(this._utils.core, modSource, this._language);
 				if (!metadata.id) {
 					throw new Error('Mod id must be specified in the source code');
-				} else if (metadata.id !== data.modId.replace(/^local@/, '')) {
+				} else if (metadata.id !== bareModId(data.modId)) {
 					throw new Error('Mod id specified in the source code doesn\'t match');
 				}
 
@@ -1521,6 +1574,15 @@ class WindhawkPanel {
 			webviewIPC.updateAppSettingsReply(this._webview, message.messageId, {
 				appSettings: data.appSettings,
 				succeeded
+			});
+		},
+		// Running at startup is an option of the native app's: this panel offers
+		// none, so the settings page leaves the row out and never sends
+		// setRunAtStartup.
+		getRunAtStartup: message => {
+			webviewIPC.getRunAtStartupReply(this._webview, message.messageId, {
+				available: false,
+				enabled: false,
 			});
 		},
 		showAdvancedDebugLogOutput: message => {
@@ -1730,11 +1792,12 @@ class WindhawkPanel {
 
 	private async _fetchRepositoryMods(language: string) {
 		const catalog = await this._utils.core.fetchCatalog(language);
-		// Record the catalog's latest versions in the user profile. The tray
-		// picks the new versions up through its own watcher on the profile
-		// file, so nothing is posted to it here.
+		// Record the catalog's latest versions in the user profile, and the
+		// offers of the external mods. The tray picks the new versions up
+		// through its own watcher on the profile file, so nothing is posted to
+		// it here.
 		await this._utils.core.syncCatalogToProfile(catalog);
-		return catalog.mods;
+		return catalog;
 	}
 }
 
@@ -1947,6 +2010,31 @@ class WindhawkViewProvider implements vscode.WebviewViewProvider {
 		await this._postEditedModDetails();
 	}
 
+	private _changeEditedModId(modId: string) {
+		this._utils.editorWorkspace.setEditorModeModId(modId);
+
+		this._editedModId = modId;
+		webviewIPC.setEditedModId(this._view?.webview, {
+			modId
+		});
+	}
+
+	// Continue under the new id when the core moved the mod there before the
+	// compile failed, which leaves it installed there. The new id was free when
+	// the compile started, so a mod there is the edited one, unless the old id
+	// still holds the configuration.
+	private async _followRenameOfFailedCompile(oldModId: string, modId: string) {
+		try {
+			const moved = await this._utils.core.doesModExist('local@' + modId) &&
+				await this._utils.core.getModConfig('local@' + oldModId) === null;
+			if (moved) {
+				this._changeEditedModId(modId);
+			}
+		} catch (e) {
+			reportException(e);
+		}
+	}
+
 	public async appSettingsUpdated() {
 		const newAppSettings = await this._utils.core.getAppSettings();
 		this._language = newAppSettings.language;
@@ -2056,6 +2144,9 @@ class WindhawkViewProvider implements vscode.WebviewViewProvider {
 
 			let succeeded = false;
 			let clearModified = false;
+			// The ids of the rename the compile asked the core for, once asked.
+			let renaming: { from: string; to: string } | undefined;
+			const modSourceFileName = path.basename(this._utils.editorWorkspace.getModSourcePath());
 
 			try {
 				windhawkCompilerOutput?.clear();
@@ -2095,20 +2186,18 @@ class WindhawkViewProvider implements vscode.WebviewViewProvider {
 					renameFromStorageId: modId !== oldModId ? localOldModId : undefined,
 				});
 				this._currentCompileOp = compileOp;
+				if (modId !== oldModId) {
+					renaming = { from: oldModId, to: modId };
+				}
 				const result = await compileOp.result;
 
 				if (modId !== oldModId) {
-					this._utils.editorWorkspace.setEditorModeModId(modId);
-
-					this._editedModId = modId;
-					webviewIPC.setEditedModId(this._view?.webview, {
-						modId
-					});
+					this._changeEditedModId(modId);
 				}
 
 				// A successful compile may still have emitted warnings; keep them in
 				// the compiler-output channel regardless of what panel is revealed.
-				const hasWarnings = appendCompilerWarnings(result.warnings);
+				const hasWarnings = appendCompilerWarnings(result.warnings, modSourceFileName);
 
 				// An omitted loggingEnabled preserves the mod's existing state, so
 				// query the installed config to learn whether logging ended up on.
@@ -2141,8 +2230,11 @@ class WindhawkViewProvider implements vscode.WebviewViewProvider {
 
 				succeeded = true;
 			} catch (e) {
-				reportCompilerException(e);
+				reportCompilerException(e, false, modSourceFileName);
 				this._editedModCompilationFailed = true;
+				if (renaming) {
+					await this._followRenameOfFailedCompile(renaming.from, renaming.to);
+				}
 			}
 
 			webviewIPC.compileEditedModReply(this._view?.webview, message.messageId, {
@@ -2413,20 +2505,94 @@ async function extractMetadataOrThrow(core: WindhawkCore, modSource: string, lan
 	return parsed.metadata;
 }
 
+// An external mod's terms of the update answer, which a listing entry carries for
+// one alone: its revision, and the offer the catalog sync cached for it.
+function externalModFields(
+	entry: Pick<InstalledModListEntry, 'sourceSha256' | 'externalOffer'>
+): Pick<InstalledModProfileFields, 'sourceSha256' | 'externalOffer'> {
+	return {
+		...(entry.sourceSha256 !== undefined && { sourceSha256: entry.sourceSha256 }),
+		...(entry.externalOffer && { externalOffer: entry.externalOffer }),
+	};
+}
+
+// A storage id with its local@ or external@ prefix stripped, once: the id its
+// source declares.
+function bareModId(modId: string): string {
+	return modId.replace(/^(?:local|external)@/, '');
+}
+
+// Whether two ids are one family: `x` and `external@x`, in either order. A
+// local@ id is of none.
+function isSameFamily(a: string, b: string): boolean {
+	const isCatalog = (id: string) => !id.startsWith('local@') && !isExternalModId(id);
+	return (
+		(isExternalModId(a) && isCatalog(b) && a === EXTERNAL_MOD_PREFIX + b) ||
+		(isCatalog(a) && isExternalModId(b) && b === EXTERNAL_MOD_PREFIX + a)
+	);
+}
+
 // Surface the clang warnings a successful local compile still produced. Append
 // them to the compiler-output channel and return whether anything was written,
 // so the caller can decide whether to reveal the channel (without stealing
 // focus). A clean compile or a precompiled download carries no warnings, so this
-// is a no-op there.
-function appendCompilerWarnings(warnings: string | undefined): boolean {
+// is a no-op there. Given the name of the file the source was read from, the
+// output's `<stdin>` locations name that file.
+function appendCompilerWarnings(warnings: string | undefined, sourceFileName?: string): boolean {
 	if (!warnings) {
 		return false;
+	}
+	if (sourceFileName) {
+		warnings = renameStdinLocations(warnings, sourceFileName);
 	}
 	windhawkCompilerOutput?.append(warnings + '\n');
 	return true;
 }
 
-function reportCompilerException(e: any, treatCompilationErrorAsException = false) {
+// A link to a line and clang column of a source file, its target resolved from
+// the line's text when the link is followed.
+class SourceColumnLink extends vscode.DocumentLink {
+	constructor(
+		range: vscode.Range,
+		readonly sourceUri: vscode.Uri,
+		readonly line: number,
+		readonly byteColumn: number
+	) {
+		super(range);
+	}
+}
+
+// Links each location in the compiler output that names the edited mod's source
+// file to that place in the file.
+function provideCompilerOutputLinks(document: vscode.TextDocument, editorWorkspace: EditorWorkspaceUtils) {
+	const modSourcePath = editorWorkspace.getModSourcePath();
+	const modSourceUri = vscode.Uri.file(modSourcePath);
+	const modSourceFileName = path.basename(modSourcePath);
+
+	const links: vscode.DocumentLink[] = [];
+	for (let i = 0; i < document.lineCount; i++) {
+		for (const location of findSourceLocations(document.lineAt(i).text, modSourceFileName)) {
+			const range = new vscode.Range(i, location.start, i, location.end);
+			links.push(location.column !== undefined
+				? new SourceColumnLink(range, modSourceUri, location.line, location.column)
+				: new vscode.DocumentLink(range, modSourceUri.with({ fragment: `${location.line}` })));
+		}
+	}
+	return links;
+}
+
+async function resolveCompilerOutputLink(link: vscode.DocumentLink) {
+	if (link instanceof SourceColumnLink) {
+		const source = await vscode.workspace.openTextDocument(link.sourceUri);
+		const column = link.line <= source.lineCount
+			? characterColumn(source.lineAt(link.line - 1).text, link.byteColumn)
+			: link.byteColumn;
+		link.target = link.sourceUri.with({ fragment: `${link.line},${column}` });
+	}
+	return link;
+}
+
+function reportCompilerException(e: any, treatCompilationErrorAsException = false, sourceFileName?: string) {
 	if (e instanceof CompilerKilled) {
 		windhawkCompilerOutput?.append(e.message + '\n');
 		windhawkCompilerOutput?.show();
@@ -2441,8 +2607,12 @@ function reportCompilerException(e: any, treatCompilationErrorAsException = fals
 	try {
 		let log = '';
 
-		const stdout = e.stdout.trim();
-		const stderr = e.stderr.trim();
+		let stdout = e.stdout.trim();
+		let stderr = e.stderr.trim();
+		if (sourceFileName) {
+			stdout = renameStdinLocations(stdout, sourceFileName);
+			stderr = renameStdinLocations(stderr, sourceFileName);
+		}
 
 		if ((stdout === '' && stderr === '') || e.exitCode !== 1) {
 			const exitCodeStr = e.exitCode !== null ? `0x${e.exitCode.toString(16)}` : 'unknown';

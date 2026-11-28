@@ -11,6 +11,7 @@ export const appLanguages = [
     es: 'Español',
     fa: 'فارسی',
     fr: 'Français',
+    he: 'עברית',
     hi: 'हिन्दी',
     hr: 'Hrvatski',
     ht: 'Kreyòl Ayisyen',

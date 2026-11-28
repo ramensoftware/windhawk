@@ -167,6 +167,12 @@ impl SessionInner {
     pub fn log(&self, level: LogLevel, message: impl Into<String>) {
         self.dispatcher.log(level, message);
     }
+
+    /// The dispatcher [`log`](Self::log) enqueues to, for an operation body
+    /// that captures what it needs rather than the session.
+    pub(crate) fn dispatcher(&self) -> Arc<CallbackDispatcher> {
+        self.dispatcher.clone()
+    }
 }
 
 pub struct Session {

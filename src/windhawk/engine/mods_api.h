@@ -77,6 +77,17 @@ typedef struct tagWH_URL_CONTENT {
 #define WH_MOD_VERSION L"1.0"
 #endif
 
+// The callbacks a mod can define. They're declared so that a definition with
+// another signature fails to compile.
+#ifndef WH_NO_CALLBACK_PROTOTYPES
+BOOL Wh_ModInit();
+void Wh_ModAfterInit();
+void Wh_ModBeforeUninit();
+void Wh_ModUninit();
+void Wh_ModSettingsChanged();
+BOOL Wh_ModSettingsChanged(BOOL* bReload);
+#endif
+
 #ifndef WH_EDITING
 #define Wh_Log(message, ...)                                       \
     do {                                                           \

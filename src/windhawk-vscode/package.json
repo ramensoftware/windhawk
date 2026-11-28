@@ -2,7 +2,7 @@
 	"name": "windhawk",
 	"displayName": "Windhawk",
 	"description": "Part of the Windhawk Windows customization tool",
-	"version": "2.0.0-alpha.8",
+	"version": "2.0.0-beta.1",
 	"icon": "assets/main-icon.png",
 	"publisher": "m417z",
 	"engines": {
@@ -718,6 +718,12 @@
 				}
 			}
 		},
+		"languages": [
+			{
+				"id": "windhawk-compiler-output",
+				"aliases": []
+			}
+		],
 		"grammars": [
 			{
 				"injectTo": [

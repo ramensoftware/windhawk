@@ -4,6 +4,13 @@
 //! `WindhawkUpdateTask` / `WindhawkRunBrokerTask` scheduled-task toggling through
 //! the Processes port (logged-as-warning, never fatal), reproducing
 //! `services/appSettings.ts`.
+//!
+//! The external-mods option is two values of the app-settings tree:
+//! `ShowExternalMods`, the option itself, and `ExternalModsOptionAvailable`,
+//! which only a person writes, by hand, to offer the option on a machine. The
+//! option is also offered unless the regular catalog makes it unavailable, as
+//! the profile caches it, and while it is on, so a user can always turn it off.
+//! Turning it on where it is not offered is refused.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,12 +26,16 @@ use windhawk_core_protocol::{
 use crate::callbacks::LogLevel;
 use crate::dispatch::decode_params;
 use crate::error::CoreError;
+use crate::services::profile::read_profile;
 use crate::services::settings_io::{
     open_tree, read_array, read_bool, read_number, read_string, write_array, write_bool,
     write_number, write_string,
 };
 use crate::services::wire::to_value_result;
 use crate::session::SessionInner;
+
+const SHOW_EXTERNAL_MODS: &str = "ShowExternalMods";
+const EXTERNAL_MODS_OPTION_AVAILABLE: &str = "ExternalModsOptionAvailable";
 
 /// `getAppSettings`: the full read with defaults; portable mode reports
 /// `disableRunUIScheduledTask` as `null` (the task only exists non-portable).
@@ -49,6 +60,9 @@ pub(crate) fn read_app_settings(session: &SessionInner) -> Result<AppSettings, C
     } else {
         Some(read_bool(app, "DisableRunUIScheduledTask")?)
     };
+    let show_external_mods = read_bool(app, SHOW_EXTERNAL_MODS)?;
+    let external_mods_unavailable =
+        !show_external_mods && !external_mods_option_offered(session, app)?;
 
     let settings = AppSettings {
         language: read_string(app, "Language")?.unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned()),
@@ -60,9 +74,11 @@ pub(crate) fn read_app_settings(session: &SessionInner) -> Result<AppSettings, C
         always_compile_mods_locally: read_bool(app, "AlwaysCompileModsLocally")?,
         dont_auto_show_toolkit: read_bool(app, "DontAutoShowToolkit")?,
         disable_toolkit_hotkey: read_bool(app, "DisableToolkitHotkey")?,
-        mod_tasks_dialog_delay: read_number(app, "ModTasksDialogDelay", 2000)?,
+        mod_tasks_dialog_delay: read_number(app, "ModTasksDialogDelay", 5000)?,
         safe_mode: read_bool(app, "SafeMode")?,
         logging_verbosity: read_number(app, "LoggingVerbosity", 0)?,
+        show_external_mods,
+        external_mods_unavailable,
         engine: EngineSettings {
             logging_verbosity: read_number(engine, "LoggingVerbosity", 0)?,
             include: read_array(engine, "Include")?,
@@ -73,6 +89,40 @@ pub(crate) fn read_app_settings(session: &SessionInner) -> Result<AppSettings, C
         },
     };
     Ok(settings)
+}
+
+/// Whether the external-mods option is offered whether or not it is on: by the
+/// manual value, or unless the regular catalog's flag, as the last catalog sync
+/// cached it, makes it unavailable. A profile that cannot be read caches no
+/// flag.
+fn external_mods_option_offered(
+    session: &SessionInner,
+    app: &dyn SettingsTree,
+) -> Result<bool, CoreError> {
+    Ok(read_bool(app, EXTERNAL_MODS_OPTION_AVAILABLE)?
+        || !read_profile(session).is_ok_and(|profile| profile.app_external_mods_unavailable()))
+}
+
+/// Whether the external-mods option is on: external mods are listed, and a
+/// fresh install of one is allowed.
+pub(crate) fn show_external_mods(session: &SessionInner) -> Result<bool, CoreError> {
+    let storage = session.storage();
+    read_bool(
+        &*open_tree(storage, &storage.app_settings_tree(), false)?,
+        SHOW_EXTERNAL_MODS,
+    )
+}
+
+/// The app language, the default one when it is unset or empty.
+pub(crate) fn app_language(session: &SessionInner) -> Result<String, CoreError> {
+    let storage = session.storage();
+    let language = read_string(
+        &*open_tree(storage, &storage.app_settings_tree(), false)?,
+        "Language",
+    )?;
+    Ok(language
+        .filter(|language| !language.is_empty())
+        .unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned()))
 }
 
 /// `previewAppSettingsEffects`: the restart predicate only, no write.
@@ -106,6 +156,17 @@ pub(crate) fn apply_patch(
 ) -> Result<AppSettingsIntents, CoreError> {
     let storage = session.storage();
     let result = intents(patch);
+
+    // Checked before any side effect, so a refused patch changes nothing.
+    if patch.show_external_mods == Some(true) {
+        let app = open_tree(storage, &storage.app_settings_tree(), false)?;
+        if !read_bool(&*app, SHOW_EXTERNAL_MODS)? && !external_mods_option_offered(session, &*app)?
+        {
+            return Err(CoreError::invalid_request(
+                "Cannot turn on showExternalMods: the option is not available on this machine",
+            ));
+        }
+    }
 
     if storage.portable() {
         // Portable mode has no scheduled task: a present bool is rejected. Absent
@@ -201,6 +262,7 @@ pub(crate) fn changed_subset(current: &AppSettings, patch: &AppSettingsPatch) ->
         mod_tasks_dialog_delay,
         safe_mode,
         logging_verbosity,
+        show_external_mods,
         engine,
     } = patch;
     let engine = engine
@@ -250,6 +312,7 @@ pub(crate) fn changed_subset(current: &AppSettings, patch: &AppSettingsPatch) ->
         mod_tasks_dialog_delay: diff(mod_tasks_dialog_delay, &current.mod_tasks_dialog_delay),
         safe_mode: diff(safe_mode, &current.safe_mode),
         logging_verbosity: diff(logging_verbosity, &current.logging_verbosity),
+        show_external_mods: diff(show_external_mods, &current.show_external_mods),
         engine,
     }
 }
@@ -316,6 +379,9 @@ fn serialize(session: &SessionInner, patch: &AppSettingsPatch) -> Result<(), Cor
         if let Some(v) = patch.logging_verbosity {
             write_number(tree, "LoggingVerbosity", v)?;
         }
+        if let Some(v) = patch.show_external_mods {
+            write_bool(tree, SHOW_EXTERNAL_MODS, v)?;
+        }
     }
 
     if let Some(engine) = &patch.engine
@@ -372,6 +438,7 @@ fn app_patch_has_any(patch: &AppSettingsPatch) -> bool {
         mod_tasks_dialog_delay,
         safe_mode,
         logging_verbosity,
+        show_external_mods,
         // The engine group has its OWN tree, opened separately in `serialize`
         // when `engine.has_any()`, so it does NOT contribute to the app tree's
         // open decision.
@@ -389,6 +456,7 @@ fn app_patch_has_any(patch: &AppSettingsPatch) -> bool {
         || mod_tasks_dialog_delay.is_some()
         || safe_mode.is_some()
         || logging_verbosity.is_some()
+        || show_external_mods.is_some()
 }
 
 /// How long one `schtasks.exe` toggle may run. The exec holds the exclusive
@@ -491,6 +559,8 @@ mod tests {
             mod_tasks_dialog_delay: 2000,
             safe_mode: false,
             logging_verbosity: 0,
+            show_external_mods: false,
+            external_mods_unavailable: false,
             engine: EngineSettings {
                 logging_verbosity: 0,
                 include: vec!["a.exe".to_owned()],
@@ -518,6 +588,7 @@ mod tests {
             mod_tasks_dialog_delay: Some(cur.mod_tasks_dialog_delay),
             safe_mode: None,
             logging_verbosity: Some(cur.logging_verbosity),
+            show_external_mods: Some(cur.show_external_mods),
             engine: Some(EngineSettingsPatch {
                 logging_verbosity: Some(cur.engine.logging_verbosity),
                 include: Some(cur.engine.include.clone()),

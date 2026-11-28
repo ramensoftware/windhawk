@@ -222,10 +222,19 @@ export function useModSettingsEditor(
     [initialSettings]
   );
 
+  // The mod's declared defaults are let through the value rules beside the
+  // baseline: the form's reset writes them whatever rule they break.
   const yamlToSettings = useCallback(
-    (yamlString: string, sourceSettings: ModSettings) =>
-      YamlConverter.fromYaml(yamlString, yamlValidator, t, sourceSettings),
-    [yamlValidator, t]
+    (yamlString: string, sourceSettings: ModSettings, baseline: ModSettings) =>
+      YamlConverter.fromYaml(
+        yamlString,
+        yamlValidator,
+        t,
+        sourceSettings,
+        baseline,
+        settingDefaults
+      ),
+    [yamlValidator, t, settingDefaults]
   );
 
   const yamlDeps = useMemo<ResolveInitialYamlDeps>(
@@ -436,7 +445,11 @@ export function useModSettingsEditor(
 
     if (working.mode === 'yaml') {
       if (isYamlEdited(working)) {
-        const { settings, error } = yamlToSettings(working.text, working.sourceDraft);
+        const { settings, error } = yamlToSettings(
+          working.text,
+          working.sourceDraft,
+          state.saved
+        );
         if (error || !settings) {
           showErrorMessage(formatYamlError(error ?? 'Unknown error'));
           return false;
@@ -480,8 +493,14 @@ export function useModSettingsEditor(
       return;
     }
 
+    // A value the buffer came from is let through, whatever it is: it was in the
+    // form already.
     if (isYamlEdited(working)) {
-      const { settings, error } = yamlToSettings(working.text, working.sourceDraft);
+      const { settings, error } = yamlToSettings(
+        working.text,
+        working.sourceDraft,
+        working.sourceDraft
+      );
       if (error || !settings) {
         showErrorMessage(formatYamlError(error ?? 'Unknown error'));
         return;

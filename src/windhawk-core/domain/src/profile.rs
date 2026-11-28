@@ -21,6 +21,8 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
+use crate::ModId;
+
 /// The per-mod fields that outlive the mod's removal. Both are about the
 /// repository mod rather than the copy on the machine, so a reinstall finds
 /// them, and an entry holding nothing else counts as not installed.
@@ -170,12 +172,28 @@ impl Profile {
             .as_str()
     }
 
+    /// Whether the last catalog sync found the regular catalog making the
+    /// external-mods option unavailable (`app.externalModsUnavailable`).
+    pub fn app_external_mods_unavailable(&self) -> bool {
+        self.root
+            .get("app")
+            .and_then(|app| app.get("externalModsUnavailable"))
+            == Some(&Value::Bool(true))
+    }
+
     pub fn mod_rating(&self, mod_id: &str) -> Option<i64> {
         self.mod_field(mod_id, "rating")?.as_i64()
     }
 
     pub fn mod_latest_version(&self, mod_id: &str) -> Option<&str> {
         self.mod_field(mod_id, "latestVersion")?.as_str()
+    }
+
+    /// The offer the last catalog sync cached for an external mod
+    /// (`externalOffer`), as stored. Its shape is the wire's, which this crate
+    /// does not know.
+    pub fn mod_external_offer(&self, mod_id: &str) -> Option<&Value> {
+        self.mod_field(mod_id, "externalOffer")
     }
 
     /// The mirrored `updatesDisabledForVersion`, absent when the mod's updates
@@ -216,6 +234,47 @@ impl Profile {
             .and_then(|mods| mods.get_mut(mod_id))
             .and_then(Value::as_object_mut)
             .is_some_and(|entry| entry.shift_remove("latestVersion").is_some())
+    }
+
+    /// Cache an external mod's offer on its entry, in place, returning whether
+    /// the stored value changed. Like a cached `latestVersion`, it is recorded
+    /// only on an existing, non-deleted entry.
+    pub fn set_mod_external_offer(&mut self, mod_id: &str, offer: Value) -> bool {
+        if self.is_mod_deleted(mod_id) || self.mod_external_offer(mod_id) == Some(&offer) {
+            return false;
+        }
+        self.modify_mod(mod_id, |obj| {
+            obj.insert("externalOffer".to_owned(), offer);
+            true
+        })
+    }
+
+    /// Remove a mod's cached `externalOffer` in place, so an absent mod gets no
+    /// entry, returning whether there was one.
+    pub fn remove_mod_external_offer(&mut self, mod_id: &str) -> bool {
+        self.mods_mut()
+            .and_then(|mods| mods.get_mut(mod_id))
+            .and_then(Value::as_object_mut)
+            .is_some_and(|entry| entry.shift_remove("externalOffer").is_some())
+    }
+
+    /// Cache whether the regular catalog makes the external-mods option
+    /// unavailable: `true` is stored, and anything else removes the key, so a
+    /// profile that never saw the flag carries no trace of it. Returns whether
+    /// anything changed.
+    pub fn set_app_external_mods_unavailable(&mut self, unavailable: bool) -> bool {
+        if self.app_external_mods_unavailable() == unavailable {
+            return false;
+        }
+        let Some(app) = self.root.get_mut("app").and_then(Value::as_object_mut) else {
+            return false;
+        };
+        if unavailable {
+            app.insert("externalModsUnavailable".to_owned(), Value::Bool(true));
+        } else {
+            app.shift_remove("externalModsUnavailable");
+        }
+        true
     }
 
     /// `setModDisabled`: set `disabled` to `true`, or delete it when enabling.
@@ -413,6 +472,10 @@ impl Profile {
     /// than recorded, so no flagged version is offered, and a cached version is
     /// always one that was seen unflagged - which is what lets an install of it
     /// restore the mod. The daily update check does the same.
+    ///
+    /// An external mod never gets a `latestVersion`: its offers are revisions,
+    /// cached as `externalOffer`, and the tray's count and the daily check,
+    /// which read the field, know nothing of revisions.
     pub fn update_latest_versions(
         &mut self,
         app_latest_version: Option<&str>,
@@ -445,7 +508,7 @@ impl Profile {
         }
 
         for (mod_id, latest_version) in mod_latest_versions {
-            if self.is_mod_deleted(mod_id) {
+            if self.is_mod_deleted(mod_id) || ModId::str_is_external(mod_id) {
                 continue;
             }
             // Only an existing mod is updated (the JS `const mod = mods[modId];
@@ -887,6 +950,66 @@ mod tests {
             &[("clean".to_owned(), "1.2".to_owned())],
             &["flagged".to_owned()],
         ));
+    }
+
+    #[test]
+    fn update_latest_versions_never_records_one_for_an_external_mod() {
+        let mut p = Profile::parse(Some(
+            "{\n  \"app\": {},\n  \"mods\": {\n    \"external@m\": {\n      \"version\": \"1.0\"\n    }\n  }\n}",
+        ));
+        assert!(!p.update_latest_versions(
+            None,
+            None,
+            None,
+            &[("external@m".to_owned(), "1.1".to_owned())],
+            &[],
+        ));
+        assert_eq!(p.mod_latest_version("external@m"), None);
+    }
+
+    #[test]
+    fn an_external_offer_is_cached_in_place_only_on_a_tracked_entry() {
+        let mut p = Profile::parse(Some(
+            "{\n  \"app\": {},\n  \"mods\": {\n    \"external@m\": {\n      \"version\": \"1.0\",\n      \"rating\": 4\n    },\n    \"external@gone\": {\n      \"rating\": 2\n    }\n  }\n}",
+        ));
+        let offer = json!({ "kind": "catalog", "version": "1.1" });
+        assert!(p.set_mod_external_offer("external@m", offer.clone()));
+        assert!(!p.set_mod_external_offer("external@m", offer.clone()));
+        assert_eq!(p.mod_external_offer("external@m"), Some(&offer));
+        // A removed mod's kept rating and an absent mod get no offer.
+        assert!(!p.set_mod_external_offer("external@gone", offer.clone()));
+        assert!(!p.set_mod_external_offer("external@absent", offer));
+        assert_eq!(
+            p.to_pretty(),
+            "{\n  \"app\": {},\n  \"mods\": {\n    \"external@m\": {\n      \"version\": \"1.0\",\n      \"rating\": 4,\n      \"externalOffer\": {\n        \"kind\": \"catalog\",\n        \"version\": \"1.1\"\n      }\n    },\n    \"external@gone\": {\n      \"rating\": 2\n    }\n  }\n}"
+        );
+
+        assert!(p.remove_mod_external_offer("external@m"));
+        assert!(!p.remove_mod_external_offer("external@m"));
+        assert!(!p.remove_mod_external_offer("external@absent"));
+        assert_eq!(p.mod_external_offer("external@m"), None);
+    }
+
+    #[test]
+    fn the_catalog_flag_is_cached_as_true_or_not_at_all() {
+        let mut p = Profile::parse(Some(
+            "{\n  \"app\": {\n    \"latestVersion\": \"1.8\"\n  }\n}",
+        ));
+        assert!(!p.app_external_mods_unavailable());
+        assert!(!p.set_app_external_mods_unavailable(false));
+        assert!(p.set_app_external_mods_unavailable(true));
+        assert!(!p.set_app_external_mods_unavailable(true));
+        assert!(p.app_external_mods_unavailable());
+        assert!(p.set_app_external_mods_unavailable(false));
+        assert_eq!(
+            p.to_pretty(),
+            "{\n  \"app\": {\n    \"latestVersion\": \"1.8\"\n  },\n  \"mods\": {}\n}"
+        );
+        // Anything but `true` leaves the option available.
+        let p = Profile::parse(Some(
+            "{\n  \"app\": {\n    \"externalModsUnavailable\": 1\n  }\n}",
+        ));
+        assert!(!p.app_external_mods_unavailable());
     }
 
     #[test]

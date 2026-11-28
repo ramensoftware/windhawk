@@ -55,10 +55,16 @@ pub enum ErrorCode {
     /// Repository 404 for mod/version.
     ModNotInRepo,
     /// Enabling a mod the mod catalog took off every machine
-    /// (`ModConfig::nuked`); the message carries the catalog's reason.
+    /// (`ModConfig::nuked`), or fetching the source of an external revision it
+    /// flags; the message carries the catalog's reason.
     ModNuked,
     /// Network failure to repository/update host.
     RepoUnreachable,
+    /// An external mod's source, as served, does not hash to the revision the
+    /// external catalog lists for it, so it is not the code the catalog
+    /// published. Never transient, unlike `RepoUnreachable`: a retry fetches
+    /// the same file.
+    SourceHashMismatch,
     /// clang++ exited nonzero.
     CompilerFailed,
     /// A local compile is required but the development tools (the compiler) are
@@ -173,6 +179,7 @@ mod tests {
             (ErrorCode::ModNotInRepo, "MOD_NOT_IN_REPO"),
             (ErrorCode::ModNuked, "MOD_NUKED"),
             (ErrorCode::RepoUnreachable, "REPO_UNREACHABLE"),
+            (ErrorCode::SourceHashMismatch, "SOURCE_HASH_MISMATCH"),
             (ErrorCode::CompilerFailed, "COMPILER_FAILED"),
             (ErrorCode::DevToolsMissing, "DEV_TOOLS_MISSING"),
             (ErrorCode::RestartRequired, "RESTART_REQUIRED"),

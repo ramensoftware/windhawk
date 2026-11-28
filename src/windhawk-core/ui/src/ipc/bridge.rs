@@ -24,6 +24,7 @@ use crate::ipc::reply;
 use crate::logwindow::LogController;
 use crate::pump::events::{dispatch_event, fail_terminal};
 use crate::pump::ops::{OpEntry, OpRegistry, Registered};
+use crate::startup::StartupShortcut;
 use crate::theme::NativeThemeControl;
 
 /// The single injected context every handler runs against: the stateless
@@ -75,6 +76,10 @@ pub struct BridgeCtx {
     /// the core call (the host owns the archive file dialogs). A `Win32FileDialog`
     /// in production; a fake in the headless tests, which have no window.
     pub(crate) file_dialog: Arc<dyn FileDialog>,
+    /// The run-at-startup shortcut the `getRunAtStartup`/`setRunAtStartup` handlers
+    /// read and write. A `ShellStartupShortcut` in production; a fake in the
+    /// headless tests, which keep it in memory.
+    pub(crate) startup: Arc<dyn StartupShortcut>,
 }
 
 impl BridgeCtx {
@@ -94,6 +99,7 @@ impl BridgeCtx {
         dev_tools_installed: bool,
         theme: Arc<dyn NativeThemeControl>,
         file_dialog: Arc<dyn FileDialog>,
+        startup: Arc<dyn StartupShortcut>,
     ) -> BridgeCtx {
         BridgeCtx {
             core,
@@ -105,6 +111,7 @@ impl BridgeCtx {
             dev_tools_installed,
             theme,
             file_dialog,
+            startup,
         }
     }
 

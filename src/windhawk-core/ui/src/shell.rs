@@ -42,7 +42,8 @@
 //!   the rest (reload, save as, print, share, web select, emoji, inspect, ...) and the
 //!   separators those removals leave dangling. The same keep-list governs both the
 //!   page menu (where only back/forward survive) and the editable-field menu (where the
-//!   clipboard items survive).
+//!   clipboard items survive). Below those it adds the check boxes the page offers for
+//!   the element right-clicked.
 //! - **Clipboard.** A hosted WebView2 hands every permission a browser would prompt for
 //!   to the host app, and one nobody answers becomes WebView2's own dialog - so the
 //!   front-end's copy and paste raise a permission prompt.
@@ -68,26 +69,28 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use serde::Deserialize;
 use tauri::webview::{Color, NewWindowResponse};
 use tauri::{AppHandle, Url, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 use tauri_runtime_wry::WebviewWryExt;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
-    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, ICoreWebView2, ICoreWebView2_11, ICoreWebView2_13,
-    ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2ContextMenuItem,
-    ICoreWebView2ContextMenuRequestedEventArgs, ICoreWebView2Controller,
-    ICoreWebView2PermissionRequestedEventArgs,
+    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_CHECK_BOX,
+    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+    ICoreWebView2, ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2AcceleratorKeyPressedEventArgs,
+    ICoreWebView2ContextMenuItem, ICoreWebView2ContextMenuRequestedEventArgs,
+    ICoreWebView2Controller, ICoreWebView2Environment9, ICoreWebView2PermissionRequestedEventArgs,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, ContextMenuRequestedEventHandler,
-    PermissionRequestedEventHandler, ZoomFactorChangedEventHandler, take_pwstr,
+    CustomItemSelectedEventHandler, ExecuteScriptCompletedHandler, PermissionRequestedEventHandler,
+    ZoomFactorChangedEventHandler, take_pwstr,
 };
-use windows_core::{IUnknown, Interface, PWSTR};
+use windows_core::{HSTRING, IUnknown, Interface, PWSTR, w};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -718,13 +721,14 @@ fn ctrl_down() -> bool {
     (state as u16 & 0x8000) != 0
 }
 
-/// Trim the WebView2 context menu to the items this app keeps. On the
-/// controller's `ContextMenuRequested` event the handler removes every default
+/// Trim the WebView2 context menu to the items this app keeps, and add the page's own.
+/// On the controller's `ContextMenuRequested` event the handler removes every default
 /// item that is not navigation (back/forward) or a text-editing/clipboard
 /// command (the input context menu), then drops the separators those removals
 /// leave leading, trailing, or doubled. The page menu collapses to just
 /// back/forward; the editable-field menu keeps its
-/// cut/copy/paste/undo/redo/select-all.
+/// cut/copy/paste/undo/redo/select-all. It then adds the check boxes the page offers
+/// for what was right-clicked ([`add_page_menu_items`]).
 ///
 /// Best effort, mirroring [`disable_browser_shortcuts`]: `with_wry_webview` runs the closure
 /// once the platform webview is available, and a failure to reach it leaves the default
@@ -745,12 +749,22 @@ pub fn customize_context_menu(window: &WebviewWindow) {
         let Ok(core) = core.cast::<ICoreWebView2_11>() else {
             return;
         };
+        // ICoreWebView2Environment9 creates menu items. Without it the menu is only
+        // trimmed.
+        // SAFETY: `core` is the live ICoreWebView2_11; Environment writes the environment
+        // through an out-pointer and returns an error rather than misbehaving.
+        let environment = unsafe { core.Environment() }
+            .and_then(|environment| environment.cast::<ICoreWebView2Environment9>())
+            .ok();
 
         let handler = ContextMenuRequestedEventHandler::create(Box::new(
-            move |_core: Option<ICoreWebView2>,
+            move |core: Option<ICoreWebView2>,
                   args: Option<ICoreWebView2ContextMenuRequestedEventArgs>| {
                 if let Some(args) = args {
                     prune_context_menu(&args);
+                    if let (Some(core), Some(environment)) = (core, &environment) {
+                        add_page_menu_items(core, environment.clone(), args);
+                    }
                 }
                 Ok(())
             },
@@ -764,6 +778,156 @@ pub fn customize_context_menu(window: &WebviewWindow) {
             let _ = core.add_ContextMenuRequested(&handler, &mut token);
         }
     });
+}
+
+/// A check box the page offers for the right-clicked element, as the front-end's
+/// `window.__WINDHAWK_CONTEXT_MENU__.items()` describes it.
+#[derive(Deserialize, Debug, PartialEq, Eq)]
+struct PageMenuItem {
+    key: String,
+    label: String,
+    checked: bool,
+}
+
+/// Append the page's check boxes for what was right-clicked. Only the page knows the
+/// element under the pointer, so the menu is held on a deferral while the page is asked
+/// through `items()`, and shown once its answer is in. Picking one of them hands its key
+/// back to the page's `select()`.
+///
+/// A failure at any step shows the menu without the page's items.
+fn add_page_menu_items(
+    core: ICoreWebView2,
+    environment: ICoreWebView2Environment9,
+    args: ICoreWebView2ContextMenuRequestedEventArgs,
+) {
+    // SAFETY: `args` is the live event argument WebView2 handed to the callback;
+    // GetDeferral writes the deferral through an out-pointer and errors rather than
+    // misbehaving.
+    let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
+        return;
+    };
+    let completion = deferral.clone();
+    let page = core.clone();
+    let handler = ExecuteScriptCompletedHandler::create(Box::new(
+        move |result: windows_core::Result<()>, json: String| {
+            if result.is_ok() {
+                let _ = append_page_menu_items(&page, &environment, &args, &page_menu_items(&json));
+            }
+            // SAFETY: `completion` is the live deferral taken above, completed once here.
+            unsafe { completion.Complete() }
+        },
+    ));
+    let script = w!("window.__WINDHAWK_CONTEXT_MENU__?.items() ?? null");
+    // SAFETY: `core` is the live ICoreWebView2 and `handler` a valid completion handler.
+    // On failure the handler never runs, so the deferral is completed here instead.
+    if unsafe { core.ExecuteScript(script, &handler) }.is_err() {
+        // SAFETY: `deferral` is the live deferral taken above, completed once here.
+        let _ = unsafe { deferral.Complete() };
+    }
+}
+
+/// Append `items` to the menu as check boxes, below a separator when the menu already
+/// has items above them.
+fn append_page_menu_items(
+    core: &ICoreWebView2,
+    environment: &ICoreWebView2Environment9,
+    args: &ICoreWebView2ContextMenuRequestedEventArgs,
+    items: &[PageMenuItem],
+) -> windows_core::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+
+    // SAFETY: `args` is the live event argument, held open by the deferral until this
+    // returns; MenuItems and Count write through out-pointers and error rather than
+    // overrunning.
+    let menu = unsafe { args.MenuItems() }?;
+    let mut count = 0u32;
+    // SAFETY: as above, on the live collection.
+    unsafe { menu.Count(&mut count) }?;
+
+    if count > 0 {
+        // SAFETY: `environment` is the live environment; the label is a static wide
+        // string and the icon stream is optional.
+        let separator = unsafe {
+            environment.CreateContextMenuItem(
+                w!(""),
+                None,
+                COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
+            )
+        }?;
+        // SAFETY: `count` is the end of the live collection.
+        unsafe { menu.InsertValueAtIndex(count, &separator) }?;
+        count += 1;
+    }
+
+    for item in items {
+        let entry = page_menu_check_box(core, environment, item)?;
+        // SAFETY: `count` is the end of the live collection.
+        unsafe { menu.InsertValueAtIndex(count, &entry) }?;
+        count += 1;
+    }
+    Ok(())
+}
+
+/// One of the page's items as a check box that hands its key back to the page when
+/// picked.
+fn page_menu_check_box(
+    core: &ICoreWebView2,
+    environment: &ICoreWebView2Environment9,
+    item: &PageMenuItem,
+) -> windows_core::Result<ICoreWebView2ContextMenuItem> {
+    // SAFETY: `environment` is the live environment; the label is a valid wide string for
+    // the call and the icon stream is optional.
+    let entry = unsafe {
+        environment.CreateContextMenuItem(
+            &HSTRING::from(menu_label(&item.label)),
+            None,
+            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_CHECK_BOX,
+        )
+    }?;
+    // SAFETY: `entry` is the item just created.
+    unsafe { entry.SetIsChecked(item.checked) }?;
+
+    let page = core.clone();
+    let select = HSTRING::from(page_menu_select_script(&item.key));
+    let selected = CustomItemSelectedEventHandler::create(Box::new(
+        move |_item: Option<ICoreWebView2ContextMenuItem>, _args: Option<IUnknown>| {
+            // SAFETY: `page` is the live ICoreWebView2; a script whose result is not read
+            // needs no completion handler.
+            unsafe { page.ExecuteScript(&select, None) }
+        },
+    ));
+    // The handler lives as long as the item, so the cookie is not kept.
+    let mut token = 0i64;
+    // SAFETY: `entry` is live, `selected` a valid event-handler COM object, and `token`
+    // a stack slot the call writes the cookie into.
+    unsafe { entry.add_CustomItemSelected(&selected, &mut token) }?;
+    Ok(entry)
+}
+
+/// The page's `items()` answer, as ExecuteScript renders it in JSON. Anything that is
+/// not a list of items, the `null` of a page without the hook included, is none.
+fn page_menu_items(json: &str) -> Vec<PageMenuItem> {
+    serde_json::from_str::<Option<Vec<PageMenuItem>>>(json)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// The script that tells the page which of its items was picked.
+fn page_menu_select_script(key: &str) -> String {
+    // A JSON string is a valid JavaScript string literal.
+    format!(
+        "window.__WINDHAWK_CONTEXT_MENU__?.select({})",
+        serde_json::Value::from(key)
+    )
+}
+
+/// A page label as a menu label: an `&` in a menu label marks the access key, so a
+/// literal one is doubled.
+fn menu_label(label: &str) -> String {
+    label.replace('&', "&&")
 }
 
 /// Answer the webview's clipboard permission requests for the app's own pages, so its
@@ -1625,6 +1789,41 @@ mod tests {
         use MenuSlot::{Drop, Separator};
         let slots = [Drop, Separator, Drop, Separator, Drop];
         assert_eq!(menu_items_to_remove(&slots), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn page_menu_items_are_read_from_the_pages_answer() {
+        assert_eq!(
+            page_menu_items(
+                r#"[{"key":"autoFocus","label":"Focus automatically","checked":true}]"#
+            ),
+            vec![PageMenuItem {
+                key: "autoFocus".into(),
+                label: "Focus automatically".into(),
+                checked: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_page_without_items_adds_none() {
+        assert_eq!(page_menu_items("null"), vec![]);
+        assert_eq!(page_menu_items("[]"), vec![]);
+        assert_eq!(page_menu_items(r#"{"key":"x"}"#), vec![]);
+        assert_eq!(page_menu_items(r#"[{"key":"x"}]"#), vec![]);
+    }
+
+    #[test]
+    fn the_select_script_quotes_the_key() {
+        assert_eq!(
+            page_menu_select_script(r#"a"b"#),
+            r#"window.__WINDHAWK_CONTEXT_MENU__?.select("a\"b")"#
+        );
+    }
+
+    #[test]
+    fn a_literal_ampersand_is_not_taken_for_an_access_key() {
+        assert_eq!(menu_label("Search & focus"), "Search && focus");
     }
 
     #[test]

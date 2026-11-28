@@ -26,7 +26,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use windhawk_core_protocol::{
-    HotkeyCaptureCanceled, HotkeyModifiers, ModConfig, ReviewVoteDto, SessionUser, SourceLocation,
+    ExternalOffer, HotkeyCaptureCanceled, HotkeyModifiers, ModConfig, ReviewVoteDto, SessionUser,
+    SourceLocation,
 };
 
 /// The webview IPC contract version this host implements, stamped into the
@@ -35,7 +36,7 @@ use windhawk_core_protocol::{
 /// (the round-trip test asserts equality); that JSON is the cross-language canonical
 /// value. This is distinct from the core (DLL) contract version in
 /// `windhawk_core_protocol::CONTRACT_VERSION`, a different boundary.
-pub const WEBVIEW_IPC_CONTRACT_VERSION: &str = "1.26.0";
+pub const WEBVIEW_IPC_CONTRACT_VERSION: &str = "1.31.0";
 
 /// Serialize a contract-mirror struct to its wire `Value`. The mirror structs are
 /// plain data - named fields over `String`/`bool`/`i64`/`Value`/`BTreeMap` - so
@@ -62,6 +63,8 @@ pub struct AppUiSettings {
     pub update_is_available: bool,
     pub update_is_available_bleeding_edge: bool,
     pub safe_mode: bool,
+    /// Whether explore lists external mods and the cards mark them.
+    pub show_external_mods: bool,
 }
 
 /// `getInitialAppSettings` reply: the bootstrap handshake. `contractVersion` lets the
@@ -210,11 +213,19 @@ pub struct UpdateInstalledModsDetailsEntry {
 /// project from), serialized as a JSON integer, so it round-trips losslessly; `f64`
 /// would break the exact round-trip (`3` vs `3.0`). `latestVersion` is serialized
 /// even when absent - the `string | null` the contract declares.
+///
+/// An external mod's two terms of the update answer ride beside them: its
+/// installed revision and the offer the catalog sync cached, both omitted for
+/// every other id.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledModProfileFields {
     pub latest_version: Option<String>,
     pub user_rating: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_offer: Option<ExternalOffer>,
 }
 
 /// What an `installMod` / `compileMod` reply says the mod now is: the metadata the
@@ -389,6 +400,30 @@ pub struct UpdateAppSettingsReply {
     pub succeeded: bool,
 }
 
+/// `getRunAtStartup` reply: `{ available, enabled }`. `available` is false for an
+/// installed copy, which has no such option. A failure leaves `enabled` false with
+/// the error ATTACHED out-of-band (see `commands::startup`), not modelled here.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRunAtStartupReply {
+    pub available: bool,
+    pub enabled: bool,
+}
+
+/// `setRunAtStartup` reply: `{ enabled, succeeded, conflictPath? }`. `enabled` is the
+/// state the request left; `conflictPath` is the file a shortcut in the way runs, when
+/// enabling found one and was not told to replace it, and empty for a file there that
+/// does not load as a shortcut. The failure error is ATTACHED out-of-band (see
+/// `commands::startup`), not modelled here.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SetRunAtStartupReply {
+    pub enabled: bool,
+    pub succeeded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict_path: Option<String>,
+}
+
 /// `setNewModConfig` event: `{ modId, config }`. `config` echoes the front-end's
 /// `Partial<ModConfig>` patch verbatim, so it stays a `Value`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -420,7 +455,8 @@ pub struct GetModSourceDataReply {
 }
 
 /// `getRepositoryModSourceData` reply: `{ modId, version?, data }`. `version` is
-/// echoed only when the request carried one.
+/// echoed only when the request carried one. The failure error is ATTACHED (see
+/// `commands::repo`), not modelled here.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct GetRepositoryModSourceDataReply {
@@ -437,6 +473,21 @@ pub struct GetRepositoryModSourceDataReply {
 pub struct GetModVersionsReply {
     pub mod_id: String,
     pub versions: Value,
+}
+
+/// `getRepositoryMods` reply: the catalog overlaid with installed state
+/// (`shape::catalog::repository_mods_overlay`), or `null` on failure, and why
+/// the external catalog merged into it did not load, when it did not. The
+/// overlay forwards the catalog's entries verbatim, so `mods` stays a `Value`.
+/// It is built by that shaper, so no constructor adopts this: it exists to pin
+/// the shape in the fixture test.
+#[allow(dead_code)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct GetRepositoryModsReply {
+    pub mods: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_catalog_error: Option<String>,
 }
 
 /// `getFeaturedMods` reply: `{ featuredMods }`. The projected featured subset, or
@@ -766,12 +817,19 @@ mod tests {
             "updateAppSettings" => {
                 round_trip_with_attached_error::<UpdateAppSettingsReply>(command, file, data)
             }
+            "getRunAtStartup" => {
+                round_trip_with_attached_error::<GetRunAtStartupReply>(command, file, data)
+            }
+            "setRunAtStartup" => {
+                round_trip_with_attached_error::<SetRunAtStartupReply>(command, file, data)
+            }
             "setNewModConfig" => round_trip::<SetNewModConfig>(command, file, data),
             "getModSourceData" => round_trip::<GetModSourceDataReply>(command, file, data),
-            "getRepositoryModSourceData" => {
-                round_trip::<GetRepositoryModSourceDataReply>(command, file, data)
-            }
+            "getRepositoryModSourceData" => round_trip_with_attached_error::<
+                GetRepositoryModSourceDataReply,
+            >(command, file, data),
             "getModVersions" => round_trip::<GetModVersionsReply>(command, file, data),
+            "getRepositoryMods" => round_trip::<GetRepositoryModsReply>(command, file, data),
             "getFeaturedMods" => round_trip::<GetFeaturedModsReply>(command, file, data),
             "getModSettings" => {
                 round_trip_with_attached_error::<GetModSettingsReply>(command, file, data)
@@ -839,10 +897,13 @@ mod tests {
         "updateModConfig",
         "getAppSettings",
         "updateAppSettings",
+        "getRunAtStartup",
+        "setRunAtStartup",
         "setNewModConfig",
         "getModSourceData",
         "getRepositoryModSourceData",
         "getModVersions",
+        "getRepositoryMods",
         "getFeaturedMods",
         "getModSettings",
         "getModDynamicSelectOptions",

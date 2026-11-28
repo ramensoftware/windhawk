@@ -1552,6 +1552,8 @@ bool LoadedMod::Initialize() {
     auto pWH_ModInit = reinterpret_cast<WH_MOD_INIT_T>(
         GetProcAddress(m_modModule.get(), "_Z10Wh_ModInitv"));
     if (pWH_ModInit) {
+        ToolModProcess::LegacyModInstanceCheckPatch instanceCheckPatch(
+            m_modModule.get(), m_modName.c_str());
         m_initialized = pWH_ModInit();
     } else {
         m_initialized = true;
@@ -3006,7 +3008,9 @@ std::optional<std::wstring> LoadedMod::HookSymbolsGetOnlineCache(
         if (!onlineCacheUrl.empty() && onlineCacheUrl.back() != L'/') {
             onlineCacheUrl += L'/';
         }
-    } else if (!m_modName.starts_with(L"local@")) {
+    } else if (!m_modName.starts_with(L"local@") &&
+               !m_modName.starts_with(L"external@")) {
+        // The cache is built for the mod catalog's mods only.
         onlineCacheUrl =
             L"https://ramensoftware.github.io/windhawk-mod-symbol-cache/";
         onlineCacheUrl += m_modName;

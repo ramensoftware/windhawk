@@ -495,6 +495,11 @@ void UpdateEngineModNukedValue(
         return;
     }
 
+    // An external mod's revisions are named by hash, which only the core's
+    // catalog sync knows, so for one the check reads only a reason that flags
+    // every revision, and never clears the value.
+    bool external = modId.starts_with("external@");
+
     auto& storageManager = StorageManager::GetInstance();
     std::wstring modName = Utf8ToWide(modId);
 
@@ -508,7 +513,7 @@ void UpdateEngineModNukedValue(
     auto installedVersion = config->GetString(L"Version");
 
     std::string nukedReason = *GetOnlineModNukedReason(
-        onlineEntry, installedVersion
+        onlineEntry, installedVersion && !external
                          ? std::optional(WideToUtf8(*installedVersion))
                          : std::nullopt);
     if (!nukedReason.empty()) {
@@ -529,7 +534,7 @@ void UpdateEngineModNukedValue(
         (installedVersion && OnlineModNukedIsKeyedByVersion(onlineEntry)) ||
         (onlineVersion && !onlineVersion->empty() &&
          installedVersion == Utf8ToWide(*onlineVersion));
-    if (storedReason && clean) {
+    if (storedReason && clean && !external) {
         storageManager.GetEngineModConfig(modName.c_str(), /*write=*/true)
             ->Remove(L"Nuked");
         LOG(L"Mod (%s) restored", modName.c_str());
@@ -658,6 +663,12 @@ std::optional<UpdateStatus> UpdateContentWithOnlineData(
         } catch (const std::exception& e) {
             LOG(L"Mod (%S) updating the nuked value failed: %S", key.c_str(),
                 e.what());
+        }
+
+        // An external mod is offered revisions, which the core's catalog sync
+        // caches, so the check records no version for one and counts none.
+        if (key.starts_with("external@")) {
+            continue;
         }
 
         // A mod whose offered version is flagged is offered no version, and so

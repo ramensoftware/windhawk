@@ -4,7 +4,7 @@ import { foldingClickHandler } from '@app/panel/shared/foldingClick';
 import ModSelectBox, {
   modSelectBoxRevealed,
 } from '@app/panel/shared/ModSelectBox';
-import { faCaretDown, faChevronDown } from '@fortawesome/free-solid-svg-icons';
+import { faChevronDown, faEllipsis } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { Button, Checkbox, ConfigProvider } from 'antd';
 import { useContext } from 'react';
@@ -248,7 +248,7 @@ export function ModGroupHeader({
           aria-label={t('modGroups.groupActions', { name: group.name }) as string}
           data-testid="mod-group-menu"
         >
-          <FontAwesomeIcon icon={faCaretDown} />
+          <FontAwesomeIcon icon={faEllipsis} />
         </MenuButton>
       </DropdownModal>
     </Header>

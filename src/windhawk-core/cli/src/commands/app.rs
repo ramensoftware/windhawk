@@ -142,6 +142,12 @@ fn set(
     let Some(field_type) = app_settings_schema::field_type(key) else {
         return Err(unknown_setting(key));
     };
+    if app_settings_schema::is_read_only(key) {
+        return Err(CliError::usage(format!(
+            "Setting '{key}' is read-only: Windhawk derives it from the mod catalog and from the \
+             ExternalModsOptionAvailable value in its settings, which only an administrator sets."
+        )));
+    }
 
     let new_value = app_settings_schema::parse_value(key, field_type, raw_value)?;
     // Build the dotted-key patch Value, then decode it into the typed request
@@ -178,6 +184,9 @@ fn set(
     }
 
     let applied: AppSettingsIntents = env.core.invoke_as("applyAppSettings", &params)?;
+    if key == "showExternalMods" && new_value == Value::Bool(true) {
+        env.logger.warn(EXTERNAL_MODS_WARNING);
+    }
 
     // Tray notification: matches the extension's updateAppSettings handler
     // exactly. This is the one CLI command that spawns the tray program. Every
@@ -198,6 +207,13 @@ fn set(
         restart_requested: applied.requires_restart,
     }))
 }
+
+/// What a user is told on turning external mods on, as the front-end's
+/// confirmation tells it.
+const EXTERNAL_MODS_WARNING: &str = "External mods are on. They are mods submitted to Windhawk \
+    that are waiting for review: nobody has reviewed their code. A mod runs inside other \
+    programs with your rights and can do anything they can, and you are responsible for any \
+    external mod you install, so install only what you trust its author with.";
 
 /// The shared unknown-key usage error for `get` and `set` (exit 2).
 #[track_caller]
@@ -344,7 +360,7 @@ mod render_tests {
             "alwaysCompileModsLocally": false,
             "dontAutoShowToolkit": false,
             "disableToolkitHotkey": false,
-            "modTasksDialogDelay": 2000,
+            "modTasksDialogDelay": 5000,
             "safeMode": false,
             "loggingVerbosity": 0,
             "engine": {
@@ -380,11 +396,13 @@ mod render_tests {
              engine.injectIntoGames=false\n\
              engine.injectIntoIncompatiblePrograms=false\n\
              engine.loggingVerbosity=0\n\
+             externalModsUnavailable=false\n\
              hideTrayIcon=false\n\
              language=en\n\
              loggingVerbosity=0\n\
-             modTasksDialogDelay=2000\n\
-             safeMode=false\n"
+             modTasksDialogDelay=5000\n\
+             safeMode=false\n\
+             showExternalMods=false\n"
         );
     }
 

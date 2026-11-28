@@ -3,7 +3,9 @@ import { DropdownModal, InputWithContextMenu } from '@app/components/InputWithCo
 import { ProgressSpin } from '@app/components/ProgressSpin';
 import { useNavigationBlock } from '@app/navigationBlock';
 import {
+  familyMemberOf,
   getDisplayModId,
+  isExternalModId,
   isLocalModId,
   isMobile,
   readStoredValue,
@@ -20,7 +22,7 @@ import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { App, Button, Empty, type InputRef } from 'antd';
 import { Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import styled, { css } from 'styled-components';
 import { ModDetails } from '../mod-details';
 import { ModCard } from '../shared';
@@ -28,7 +30,11 @@ import ContentHeldStill from '../shared/ContentHeldStill';
 import { type InstalledModEntry } from '../shared/installedMod';
 import { modIsRunning } from '../shared/nukedMod';
 import NukedReason from '../shared/NukedReason';
-import { compareToRepository, modHasUpdateOnOffer } from '../shared/updateOffer';
+import {
+  modHasUpdateOnOffer,
+  repositoryOffersOther,
+  standingExternalOffer,
+} from '../shared/updateOffer';
 import useKeyboardShortcut, { isTypingTarget } from '../shared/useKeyboardShortcut';
 import {
   ModGroupHeader,
@@ -52,6 +58,7 @@ import { actionTargets, ModSelectionBar, useModSelection } from './selection';
 import { ModUpdateWizard, UpdatesAvailableBar } from './update-wizard';
 import { useCancelModOperation } from './useCancelModOperation';
 import { useInstalledMods } from './useInstalledMods';
+import { useSearchAutoFocus } from './useSearchAutoFocus';
 
 // Where the grid/list choice is kept for the next visit. Anything else stored
 // reads as the grid, which is what an unwritten key gives.
@@ -214,11 +221,22 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
   const { modal } = App.useApp();
 
   const navigate = useNavigate();
+  const location = useLocation();
 
   const { modType: displayedModType, modId: displayedModId } = useParams<{
     modType: string;
     modId: string;
   }>();
+
+  const {
+    groups,
+    assign: assignToModGroup,
+    rename: renameModGroup,
+    remove: removeModGroup,
+    swap: swapModGroups,
+    swapMembers: swapModGroupMembers,
+    setCollapsed: setModGroupCollapsed,
+  } = useModGroups();
 
   // The mods on the machine, and every message the host moves one with.
   const {
@@ -246,6 +264,9 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
       },
       [displayedModId, displayedModType, navigate]
     ),
+    // A family is grouped as one mod, so the member installed takes the place
+    // of the one it replaced.
+    onModReplaced: swapModGroupMembers,
     readListingOnMount: true,
   });
 
@@ -261,7 +282,7 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
   const [viewMode, setViewMode] = useState<'grid' | 'list'>(() =>
     readStoredValue(VIEW_MODE_STORAGE_KEY) === 'list' ? 'list' : 'grid'
   );
-  const [searchInputFocused, setSearchInputFocused] = useState(!isMobile);
+  const [searchInputFocused, setSearchInputFocused] = useState(false);
 
   // Which column each block's table is sorted by, held here rather than inside
   // antd or inside the tables: the mods are ordered from it, and so is what the
@@ -272,15 +293,6 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
   const [tableSorts, setTableSorts] = useState<Record<string, ModTableSort>>(
     {}
   );
-
-  const {
-    groups,
-    assign: assignToModGroup,
-    rename: renameModGroup,
-    remove: removeModGroup,
-    swap: swapModGroups,
-    setCollapsed: setModGroupCollapsed,
-  } = useModGroups();
 
   // Where a selection is being sent, and which group is being renamed. Neither
   // joins modalIsOpen: that set holds the route back for things that would be
@@ -295,6 +307,8 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
   const [renameGroupId, setRenameGroupId] = useState<string | null>(null);
 
   const searchInputRef = useRef<InputRef>(null);
+  const { autoFocus: searchAutoFocus, contextMenuItems: searchContextMenuItems } =
+    useSearchAutoFocus();
 
   // Keyboard shortcut: "/" to focus search (desktop only). Not offered while mod
   // details are shown, since the search input is hidden then.
@@ -478,16 +492,26 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
   // The mods an update is waiting for, read off every installed mod rather than
   // off installedModsFilteredAndSorted: the bar and the wizard describe the
   // machine, not the search box, so a user who has typed a filter still gets the
-  // true count.
+  // true count. Less an external mod offered its catalog mod in its place: that
+  // switch changes the mod's id and is taken from the mod's page, which asks
+  // first.
   const updatableMods = useMemo(
     () =>
       Object.entries(installedMods ?? {})
-        .filter(([modId, mod]) => modHasUpdateOnOffer(modId, mod))
-        .map(([modId, mod]) => ({
-          modId,
-          name: mod.metadata?.name || getDisplayModId(modId),
-          installedVersion: mod.metadata?.version,
-        })),
+        .filter(
+          ([modId, mod]) =>
+            modHasUpdateOnOffer(modId, mod) &&
+            standingExternalOffer(modId, mod)?.kind !== 'catalog'
+        )
+        .map(([modId, mod]) => {
+          const offer = standingExternalOffer(modId, mod);
+          return {
+            modId,
+            name: mod.metadata?.name || getDisplayModId(modId),
+            installedVersion: mod.metadata?.version,
+            ...(offer?.kind === 'revision' && { revision: offer.sha256 }),
+          };
+        }),
     [installedMods]
   );
 
@@ -508,6 +532,7 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
             author: mod.metadata?.author,
             version: mod.metadata?.version,
             isLocal: isLocalModId(modId),
+            isExternal: isExternalModId(modId),
             updateAvailable: modHasUpdateOnOffer(modId, mod),
             disabled: !modIsRunning(mod.config),
             notCompiled: !mod.config,
@@ -635,10 +660,15 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
 
     const maxFeaturedModsToShow = 5;
 
-    // Return a random sample of non-installed mods.
-    const notInstalled = featuredModsShuffled.filter(
-      ([modId, mod]) => !installedMods?.[modId]
-    );
+    // Return a random sample of non-installed mods. A mod whose family member
+    // is installed is on the machine in that form.
+    const notInstalled = featuredModsShuffled.filter(([modId]) => {
+      const familyMember = familyMemberOf(modId);
+      return (
+        !installedMods?.[modId] &&
+        !(familyMember && installedMods?.[familyMember])
+      );
+    });
     return notInstalled.slice(0, maxFeaturedModsToShow);
   }, [featuredModsShuffled, installedMods]);
 
@@ -825,6 +855,28 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
 
   useNavigationBlock(modalIsOpen);
 
+  // The last switch of a mod for its catalog mod, and the history entry it was
+  // asked from. The pane moves from the one to the other in an effect, which
+  // runs after the commit that lifts the hold above: the reply settles the
+  // switch before that commit. Only while the pane is on that entry, so the move
+  // is made once, and a later visit to the mod it switched from stays there.
+  const [switched, setSwitched] = useState<{
+    from: string;
+    to: string;
+    locationKey: string;
+  }>();
+
+  useEffect(() => {
+    if (
+      switched &&
+      !modalIsOpen &&
+      location.key === switched.locationKey &&
+      displayedModId === switched.from
+    ) {
+      navigate('/mods/local/' + switched.to, { replace: true });
+    }
+  }, [switched, modalIsOpen, location.key, displayedModId, navigate]);
+
   // Escape gives the selection back. Offered only while there is one to give
   // back and while the list is what the key would belong to: a dialog of this
   // screen's own, or the details pane it opens over itself, has a better claim
@@ -855,6 +907,18 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
     !!displayedModId &&
     !!installedMods[displayedModId];
 
+  // The installed other member of the shown mod's family, which installing the
+  // shown one takes the place of: one member of a family runs at a time.
+  const displayedFamilyMember =
+    displayedModId && familyMemberOf(displayedModId);
+  const replacesModId =
+    displayedModId &&
+    !installedMods[displayedModId] &&
+    displayedFamilyMember &&
+    installedMods[displayedFamilyMember]
+      ? displayedFamilyMember
+      : undefined;
+
   // One card, wherever its block puts it. The blocks hold ids, so the mod is
   // looked up rather than carried along with them.
   const renderModCard = (modId: string) => {
@@ -874,6 +938,7 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
         }
         title={mod.metadata?.name || getDisplayModId(modId)}
         isLocal={isLocalModId(modId)}
+        isExternal={isExternalModId(modId)}
         description={mod.metadata?.description}
         buttons={[
           {
@@ -984,7 +1049,8 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
             <SearchFilterContainer>
               <SearchFilterInput
                 ref={searchInputRef}
-                autoFocus={!isMobile}
+                autoFocus={!isMobile && searchAutoFocus}
+                contextMenuItems={searchContextMenuItems}
                 data-testid="mods-search"
                 prefix={<FontAwesomeIcon icon={faSearch} />}
                 placeholder={t(isMobile || searchInputFocused ? 'modSearch.placeholder' : 'modSearch.placeholderWithHint') as string}
@@ -1268,10 +1334,11 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
               loadRepositoryData:
                 !isLocalModId(displayedModId) &&
                 (!showsInstalledMod ||
-                  compareToRepository(
-                    installedMods[displayedModId].metadata?.version,
-                    installedMods[displayedModId].latestVersion
-                  ).kind === 'offered'),
+                  repositoryOffersOther(
+                    displayedModId,
+                    installedMods[displayedModId]
+                  )),
+              replacesModId,
               // Every one of them, the install included: whether a mod that is
               // already on the machine offers one is the header's answer from
               // that fact, not this screen's from which list it was opened out
@@ -1280,13 +1347,48 @@ function ModsBrowserLocal({ ContentWrapper }: Props) {
                 installMod: (modSource: string) =>
                   trackModOperation(
                     { modId: displayedModId },
-                    installMod({ modId: displayedModId, modSource })
+                    installMod(
+                      replacesModId
+                        ? { modId: displayedModId, modSource, replacesModId }
+                        : { modId: displayedModId, modSource }
+                    )
                   ),
                 updateMod: (modSource: string) =>
                   trackModOperation(
                     { modId: displayedModId, updating: true },
                     installMod({ modId: displayedModId, modSource })
                   ),
+                // The catalog mod takes the external one's place, and this pane
+                // follows it there.
+                switchToCatalogMod: (modSource: string) => {
+                  const catalogModId = isExternalModId(displayedModId)
+                    ? familyMemberOf(displayedModId)
+                    : null;
+                  if (!catalogModId) {
+                    return;
+                  }
+                  const switched = installMod({
+                    modId: catalogModId,
+                    modSource,
+                    replacesModId: displayedModId,
+                  });
+                  trackModOperation(
+                    { modId: catalogModId, updating: true },
+                    switched
+                  );
+                  void switched.then((result) => {
+                    if (
+                      result.status === 'reply' &&
+                      result.data.installedModDetails
+                    ) {
+                      setSwitched({
+                        from: displayedModId,
+                        to: catalogModId,
+                        locationKey: location.key,
+                      });
+                    }
+                  });
+                },
                 forkModFromSource: (modSource: string) =>
                   forkMod({ modId: displayedModId, modSource }),
                 compileMod: () =>

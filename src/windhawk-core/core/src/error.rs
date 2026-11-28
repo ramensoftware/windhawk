@@ -35,6 +35,15 @@ pub enum CoreErrorKind {
     ModNuked { mod_id: String, reason: String },
     #[error("{message}")]
     RepoUnreachable { message: String, url: String },
+    #[error(
+        "the source served for mod '{mod_id}' is not the revision the external catalog lists: \
+         its SHA-256 is {actual}, not {expected}"
+    )]
+    SourceHashMismatch {
+        mod_id: String,
+        expected: String,
+        actual: String,
+    },
     #[error("{message}")]
     CompilerFailed {
         /// The human message, built like the TS `CompilerError` (exit-code and
@@ -93,6 +102,7 @@ impl CoreErrorKind {
             Self::ModNotInRepo { .. } => ErrorCode::ModNotInRepo,
             Self::ModNuked { .. } => ErrorCode::ModNuked,
             Self::RepoUnreachable { .. } => ErrorCode::RepoUnreachable,
+            Self::SourceHashMismatch { .. } => ErrorCode::SourceHashMismatch,
             Self::CompilerFailed { .. } => ErrorCode::CompilerFailed,
             Self::DevToolsMissing { .. } => ErrorCode::DevToolsMissing,
             Self::RestartRequired { .. } => ErrorCode::RestartRequired,
@@ -116,6 +126,11 @@ impl CoreErrorKind {
             }
             Self::ModNuked { mod_id, reason } => Some(json!({ "modId": mod_id, "reason": reason })),
             Self::RepoUnreachable { url, .. } => Some(json!({ "url": url })),
+            Self::SourceHashMismatch {
+                mod_id,
+                expected,
+                actual,
+            } => Some(json!({ "modId": mod_id, "expected": expected, "actual": actual })),
             Self::CompilerFailed {
                 target,
                 exit_code,
@@ -214,7 +229,8 @@ impl CoreError {
         )
     }
 
-    /// Enabling a mod whose global configuration holds the catalog's `reason`.
+    /// A mod, or the revision of it on offer, the catalog took off every machine
+    /// for `reason`.
     #[track_caller]
     pub fn mod_nuked(mod_id: impl Into<String>, reason: impl Into<String>) -> CoreError {
         Self::with_location(
@@ -232,6 +248,24 @@ impl CoreError {
             CoreErrorKind::RepoUnreachable {
                 message: message.into(),
                 url: url.into(),
+            },
+            Location::caller(),
+        )
+    }
+
+    /// An external mod's source that hashes to `actual` where the external
+    /// catalog lists `expected`.
+    #[track_caller]
+    pub fn source_hash_mismatch(
+        mod_id: impl Into<String>,
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+    ) -> CoreError {
+        Self::with_location(
+            CoreErrorKind::SourceHashMismatch {
+                mod_id: mod_id.into(),
+                expected: expected.into(),
+                actual: actual.into(),
             },
             Location::caller(),
         )

@@ -17,6 +17,19 @@
         "nuked": "",
         "userRating": 0
       },
+      "external@sub-mod": {
+        "latestVersion": null,
+        "installedVersion": "1.0",
+        "updatesDisabledForVersion": "",
+        "nuked": "",
+        "userRating": 4,
+        "sourceSha256": "1f3c0a4d5e6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4de9a0",
+        "externalOffer": {
+          "kind": "revision",
+          "version": "1.1",
+          "sha256": "9b2e5f1d4c3b2a19087f6e5d4c3b2a1908f7e6d5c4b3a29180796857463041c7"
+        }
+      },
       "gamma@3": {
         "latestVersion": null,
         "installedVersion": null,

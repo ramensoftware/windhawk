@@ -24,6 +24,7 @@ use windhawk_core_protocol::{
 
 use crate::Environment;
 use crate::args::{ConflictArg, DataExportArgs, DataImportArgs};
+use crate::commands::is_local_id;
 use crate::error::{CliError, arch_label};
 use crate::logger::Logger;
 use crate::output::CommandResult;
@@ -168,13 +169,6 @@ fn validate_import_per_mod_scope(
     Ok(())
 }
 
-/// Whether a storage id is a `local@` id. The CLI cannot reach the `domain`
-/// predicate (no `cli -> domain` edge), so the prefix rule is restated once
-/// here for both scope resolvers.
-fn is_local_id(id: &str) -> bool {
-    id.starts_with("local@")
-}
-
 /// The archive mod ids the scope selects: an explicit list is itself the scope; a
 /// keyword scope resolves against the archive's mods (`none` selects nothing).
 fn import_scope_ids(manifest: &UserDataManifest, scope: &ModScope) -> BTreeSet<String> {
@@ -234,7 +228,10 @@ fn report_import_progress(logger: Logger, event: &OperationEvent) {
     match progress.status {
         ImportProgressStatus::Installing => logger.info(&format!("{pos} Importing {id}...")),
         ImportProgressStatus::Installed => logger.info(&format!("{pos} Installed {id}")),
-        ImportProgressStatus::Skipped => logger.info(&format!("{pos} Skipped {id}")),
+        ImportProgressStatus::Skipped => match progress.message.as_deref() {
+            Some(reason) => logger.info(&format!("{pos} Skipped {id}: {reason}")),
+            None => logger.info(&format!("{pos} Skipped {id}")),
+        },
         ImportProgressStatus::Failed => {
             let reason = progress.message.as_deref().unwrap_or("import failed");
             logger.warn(&format!("{pos} Failed {id}: {reason}"));
@@ -585,6 +582,7 @@ impl CommandResult for InspectResult {
         for m in &self.manifest.mods {
             let facets = [
                 m.is_local.then_some("local"),
+                m.is_external.then_some("external"),
                 m.has_source.then_some("source"),
                 m.has_settings.then_some("settings"),
                 m.has_config.then_some("config"),
@@ -783,6 +781,7 @@ mod render_tests {
                     ManifestModEntry {
                         mod_id: "taskbar-clock".to_owned(),
                         is_local: false,
+                        is_external: false,
                         version: "1.2.0".to_owned(),
                         name: Some("Taskbar Clock".to_owned()),
                         has_source: false,
@@ -792,7 +791,18 @@ mod render_tests {
                     ManifestModEntry {
                         mod_id: "local@my-mod".to_owned(),
                         is_local: true,
+                        is_external: false,
                         version: "0.1".to_owned(),
+                        name: None,
+                        has_source: true,
+                        has_settings: false,
+                        has_config: false,
+                    },
+                    ManifestModEntry {
+                        mod_id: "external@sub-mod".to_owned(),
+                        is_local: false,
+                        is_external: true,
+                        version: "1.0".to_owned(),
                         name: None,
                         has_source: true,
                         has_settings: false,
@@ -804,9 +814,10 @@ mod render_tests {
         assert_eq!(
             render_text(&result),
             "appSettings: yes\n\
-             mods: 2\n\
+             mods: 3\n\
              \x20 taskbar-clock 1.2.0 [settings, config]\n\
-             \x20 local@my-mod 0.1 [local, source]\n"
+             \x20 local@my-mod 0.1 [local, source]\n\
+             \x20 external@sub-mod 1.0 [external, source]\n"
         );
     }
 

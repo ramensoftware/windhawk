@@ -29,6 +29,7 @@ pub fn app_ui_settings(
         update_is_available,
         update_is_available_bleeding_edge,
         safe_mode: settings.safe_mode,
+        show_external_mods: settings.show_external_mods,
     }
 }
 
@@ -52,6 +53,8 @@ mod tests {
             mod_tasks_dialog_delay: 2000,
             safe_mode: true,
             logging_verbosity: app_verbosity,
+            show_external_mods: true,
+            external_mods_unavailable: false,
             engine: EngineSettings {
                 logging_verbosity: engine_verbosity,
                 include: vec![],
@@ -79,6 +82,7 @@ mod tests {
                 "updateIsAvailable": true,
                 "updateIsAvailableBleedingEdge": false,
                 "safeMode": true,
+                "showExternalMods": true,
             })
         );
     }

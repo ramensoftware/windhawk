@@ -487,6 +487,19 @@ impl Http for WindowsHttp {
             sink.on_chunk(&buf[..read as usize]);
         }
 
+        // A chunked or decoded body cut off mid-transfer fails in WinHTTP
+        // itself, but one framed by its Content-Length alone ends the loop above
+        // normally. A 204 or 304 has no body, whatever length it announces.
+        if let Some(expected) = content_length
+            && total < expected
+            && !matches!(status, 204 | 304)
+        {
+            return Err(HttpError::transport(
+                format!("response body ended after {total} of {expected} bytes"),
+                0,
+            ));
+        }
+
         Ok(HttpResponse { status, etag })
     }
 }

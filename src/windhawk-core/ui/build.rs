@@ -11,7 +11,9 @@
 //! the app, so there is nothing extra to stage here.
 //!
 //! The third piece is the application manifest ([`embed_app_manifest`]), which
-//! the linker embeds in the app executable and the test binaries alike.
+//! the linker embeds in the app executable and the test binaries alike, and the
+//! fourth the entry points the executable exports to mods
+//! ([`export_extension_entry_points`]).
 
 use std::env;
 use std::fs;
@@ -22,6 +24,7 @@ use tauri_build::{Attributes, WindowsAttributes};
 fn main() {
     ensure_placeholder_assets();
     embed_app_manifest();
+    export_extension_entry_points();
     // Two manifests in one binary is a link error.
     let attributes =
         Attributes::new().windows_attributes(WindowsAttributes::new_without_app_manifest());
@@ -74,4 +77,19 @@ fn embed_app_manifest() {
     // Embed it as written; the linker otherwise adds an `asInvoker` trustInfo section of
     // its own.
     println!("cargo:rustc-link-arg=/MANIFESTUAC:NO");
+}
+
+/// The functions mods find in the executable (src/extension/exports.rs).
+const EXTENSION_ENTRY_POINTS: [&str; 3] = [
+    "WhUiExtensionRegister",
+    "WhUiExtensionPostMessage",
+    "WhUiExtensionUnregister",
+];
+
+/// Have the linker export [`EXTENSION_ENTRY_POINTS`] from the app executable, which
+/// rustc exports nothing from.
+fn export_extension_entry_points() {
+    for name in EXTENSION_ENTRY_POINTS {
+        println!("cargo:rustc-link-arg-bins=/EXPORT:{name}");
+    }
 }

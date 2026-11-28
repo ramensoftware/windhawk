@@ -64,7 +64,9 @@ export function useInstalledModsState({
 
   // A mod can be installed, enabled, configured, switched to another user
   // configuration or removed outside this window.
-  useResync(refreshInstalledMods, { onMount: readListingOnMount });
+  const rereadInstalledMods = useResync(refreshInstalledMods, {
+    onMount: readListingOnMount,
+  });
 
   // What an install or a recompile leaves on the machine: the mod as the host
   // lists it now, which is the whole entry - a mod that was not on the machine
@@ -78,7 +80,9 @@ export function useInstalledModsState({
   // (the profile write behind an install is the host's own, so no update event
   // follows) - it would stand until the next full listing. So what was already
   // known about the profile side is kept, and only the operation's own side -
-  // metadata and config - is taken.
+  // metadata and config - is taken. An external mod's revision and offer are
+  // about the source on the machine, so they are kept over a recompile, which
+  // leaves the source where it was, and not over an install, which replaces it.
   //
   // Built as a new entry rather than patched into the details: `details` is the
   // reply's own object, which this does not own and which React may hand back
@@ -88,7 +92,8 @@ export function useInstalledModsState({
     (
       modId: string,
       details: InstalledModDetails,
-      profileFieldsKnown = true
+      profileFieldsKnown = true,
+      operation: 'install' | 'compile' = 'install'
     ) => {
       applyWrite(modId, (known) =>
         profileFieldsKnown || !known
@@ -97,6 +102,10 @@ export function useInstalledModsState({
               ...details,
               latestVersion: known.latestVersion,
               userRating: known.userRating,
+              ...(operation === 'compile' && {
+                sourceSha256: known.sourceSha256,
+                externalOffer: known.externalOffer,
+              }),
             }
       );
     },
@@ -180,6 +189,19 @@ export function useInstalledModsState({
               if (entry) {
                 entry.latestVersion = updatedDetails.latestVersion;
                 entry.userRating = updatedDetails.userRating;
+                // An external mod's terms in place of the version above. Absent
+                // is a term as well: the offer the sync no longer makes, and
+                // nothing at all for any other mod.
+                if (updatedDetails.sourceSha256 === undefined) {
+                  delete entry.sourceSha256;
+                } else {
+                  entry.sourceSha256 = updatedDetails.sourceSha256;
+                }
+                if (updatedDetails.externalOffer === undefined) {
+                  delete entry.externalOffer;
+                } else {
+                  entry.externalOffer = updatedDetails.externalOffer;
+                }
                 // A mod on disk whose source the host cannot read has no
                 // metadata here, and one that was never compiled no config - so
                 // for either there is nothing to write, and nothing to invent to
@@ -211,6 +233,7 @@ export function useInstalledModsState({
     installedMods,
     applyInstalledModDetails,
     applyInstalledModsListing,
+    rereadInstalledMods,
     modWriteMark,
     modWrittenSince,
     applyWrite,
@@ -222,6 +245,8 @@ type Args = {
   // Told after a mod is removed, for an owner with somewhere to be when the mod
   // it was showing goes away.
   onModDeleted?: (modId: string) => void;
+  // Told after an install takes the place of the mod's family member.
+  onModReplaced?: (replacedModId: string, modId: string) => void;
   readListingOnMount?: boolean;
 };
 
@@ -238,12 +263,14 @@ type Args = {
  */
 export function useInstalledMods({
   onModDeleted,
+  onModReplaced,
   readListingOnMount,
 }: Args = {}) {
   const {
     installedMods,
     applyInstalledModDetails,
     applyInstalledModsListing,
+    rereadInstalledMods,
     modWriteMark,
     modWrittenSince,
     applyWrite,
@@ -254,7 +281,8 @@ export function useInstalledMods({
 
   // An error beside a non-null details is the host saying the mod is on the
   // machine but it could not read the mod back after putting it there - so the
-  // details are the operation's own report and not the whole entry.
+  // details are the operation's own report and not the whole entry. An install
+  // that took the place of the mod's family member leaves that one gone.
   const installMod = useCallback(
     async (data: InstallModData) => {
       const result = await postInstallMod(data);
@@ -264,10 +292,14 @@ export function useInstalledMods({
           result.data.installedModDetails,
           !result.data.error
         );
+        if (data.replacesModId) {
+          applyWrite(data.replacesModId, () => undefined);
+          onModReplaced?.(data.replacesModId, data.modId);
+        }
       }
       return result;
     },
-    [postInstallMod, applyInstalledModDetails]
+    [postInstallMod, applyInstalledModDetails, applyWrite, onModReplaced]
   );
 
   const { compileMod: postCompileMod, compileModPending } = useCompileMod();
@@ -279,7 +311,8 @@ export function useInstalledMods({
         applyInstalledModDetails(
           data.modId,
           result.data.compiledModDetails,
-          !result.data.error
+          !result.data.error,
+          'compile'
         );
       }
       return result;
@@ -346,6 +379,7 @@ export function useInstalledMods({
     installedMods,
     applyInstalledModDetails,
     applyInstalledModsListing,
+    rereadInstalledMods,
     modWriteMark,
     modWrittenSince,
     installMod,

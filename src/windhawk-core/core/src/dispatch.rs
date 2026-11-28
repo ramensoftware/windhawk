@@ -337,7 +337,8 @@ static COMMANDS: &[CommandSpec] = &[
     // Process execution.
     CommandSpec {
         // Staged keyed-`Mod` lock: the slow compile runs unlocked, the commit
-        // takes the exclusive side (keyed on `storageId`) inside the body.
+        // takes the exclusive side (keyed on `storageId`, and on the family
+        // member it checks) inside the body.
         name: "compileInstalledMod",
         kind: CommandKind::Async,
         locks: LockSpec::ModStaged,
@@ -346,8 +347,8 @@ static COMMANDS: &[CommandSpec] = &[
     },
     // Install: the full install/reinstall flow. Staged keyed-`Mod` lock like
     // compileInstalledMod - the slow compile/download runs unlocked, the commit
-    // takes the exclusive keyed lock(s) inside the body (two for a
-    // `renameFromStorageId` install).
+    // takes the exclusive keyed lock(s) inside the body (also those of a
+    // `renameFromStorageId` and of the family member it checks).
     CommandSpec {
         name: "installMod",
         kind: CommandKind::Async,

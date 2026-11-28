@@ -1,6 +1,7 @@
 import { useCallback, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import useSWR, { useSWRConfig } from 'swr';
+import { isExternalModId } from '@app/utils';
 import { useGetRepositoryMods } from '@app/webviewIPC';
 import type { ModMetadata, RepositoryDetails } from '@app/webviewIPCMessages';
 
@@ -11,19 +12,30 @@ type RepositoryModsListing = Record<
     repository: {
       metadata: ModMetadata;
       details?: Pick<RepositoryDetails, 'nuked'>;
+      source?: { sha256: string };
+      pullRequest?: string;
     };
   }
 >;
 
-// What the cache keeps of a mod the host's listing carries.
-type ListedMod = {
+// What the cache keeps of a mod the host's listing carries. An external entry
+// also carries the revision it lists, which its flag is read for, and its pull
+// request.
+export type ListedMod = {
   name: string | undefined;
   nuked: RepositoryDetails['nuked'];
+  revision?: string;
+  pullRequest?: string;
 };
 
-// What the cache holds for a language: each mod the host's listing carries, or
-// null where the host had no listing to give.
-type RepositoryListing = Record<string, ListedMod> | null;
+// What the cache holds for a language: each mod the host's listing carries, and
+// whether the external catalog merged into it failed to load, which leaves the
+// listing without any external mod - or null where the host had no listing to
+// give.
+type RepositoryListing = {
+  mods: Record<string, ListedMod>;
+  externalCatalogFailed: boolean;
+} | null;
 
 export type RepositoryModNameState = {
   // The name the repository lists the mod under. Undefined while the listing
@@ -39,18 +51,29 @@ const listingKey = (language: string) => ['repositoryListing', language];
 
 // The fields read off the cache alone, so the session does not hold the
 // listing's others for them.
-function cachedListing(mods: RepositoryModsListing | null): RepositoryListing {
+function cachedListing(
+  mods: RepositoryModsListing | null,
+  externalCatalogError: string | undefined
+): RepositoryListing {
   return (
-    mods &&
-    Object.fromEntries(
-      Object.entries(mods).map(([modId, mod]) => [
-        modId,
-        {
-          name: mod.repository.metadata.name,
-          nuked: mod.repository.details?.nuked,
-        },
-      ])
-    )
+    mods && {
+      mods: Object.fromEntries(
+        Object.entries(mods).map(([modId, mod]) => [
+          modId,
+          {
+            name: mod.repository.metadata.name,
+            nuked: mod.repository.details?.nuked,
+            ...(mod.repository.source && {
+              revision: mod.repository.source.sha256,
+            }),
+            ...(mod.repository.pullRequest && {
+              pullRequest: mod.repository.pullRequest,
+            }),
+          },
+        ])
+      ),
+      externalCatalogFailed: externalCatalogError !== undefined,
+    }
   );
 }
 
@@ -65,10 +88,12 @@ export function useCacheRepositoryListing() {
   // the callback holds still and a screen keying its own read on it does not
   // read again on a language change.
   return useCallback(
-    (mods: RepositoryModsListing) => {
-      void mutate(listingKey(i18n.language), cachedListing(mods), {
-        revalidate: false,
-      });
+    (mods: RepositoryModsListing, externalCatalogError?: string) => {
+      void mutate(
+        listingKey(i18n.language),
+        cachedListing(mods, externalCatalogError),
+        { revalidate: false }
+      );
     },
     [i18n, mutate]
   );
@@ -105,7 +130,10 @@ function useRepositoryListing(read: boolean) {
       if (!current || result.status !== 'reply') {
         return;
       }
-      await mutate(cachedListing(result.data.mods), { revalidate: false });
+      await mutate(
+        cachedListing(result.data.mods, result.data.externalCatalogError),
+        { revalidate: false }
+      );
     })();
     return () => {
       current = false;
@@ -120,7 +148,54 @@ function useRepositoryListing(read: boolean) {
  */
 export function useRepositoryModName(modId: string): RepositoryModNameState {
   const listing = useRepositoryListing(true);
-  return { name: listing?.[modId]?.name, isLoading: listing === undefined };
+  return { name: listing?.mods[modId]?.name, isLoading: listing === undefined };
+}
+
+export type ListedModState = {
+  // The mod as the host's listing carries it. Undefined while the listing is on
+  // its way, where the host had none, and for a mod it does not list.
+  listed: ListedMod | undefined;
+  // Whether the listing is in hand and does not carry the mod - which a listing
+  // that could not load the external catalog says of no external mod.
+  unlisted: boolean;
+};
+
+function listedModState(
+  listing: RepositoryListing | undefined,
+  modId: string
+): ListedModState {
+  const listed = listing?.mods[modId];
+  return {
+    listed,
+    unlisted:
+      !!listing &&
+      !listed &&
+      !(isExternalModId(modId) && listing.externalCatalogFailed),
+  };
+}
+
+/**
+ * A mod as the host's listing carries it, read from the host only when `read`
+ * holds.
+ */
+export function useRepositoryListedMod(
+  modId: string,
+  read: boolean
+): ListedModState {
+  return listedModState(useRepositoryListing(read), modId);
+}
+
+/**
+ * Mods as the host's listing carries them, in the order named, read from the
+ * host only when `read` holds. One read for all of them: each hook above that
+ * finds the cache empty reads on its own.
+ */
+export function useRepositoryListedMods(
+  modIds: readonly string[],
+  read: boolean
+): ListedModState[] {
+  const listing = useRepositoryListing(read);
+  return modIds.map((modId) => listedModState(listing, modId));
 }
 
 /**
@@ -132,5 +207,5 @@ export function useRepositoryModNuked(
   modId: string,
   read: boolean
 ): RepositoryDetails['nuked'] {
-  return useRepositoryListing(read)?.[modId]?.nuked;
+  return useRepositoryListedMod(modId, read).listed?.nuked;
 }

@@ -36,6 +36,8 @@ pub const APP_SETTINGS_SCHEMA: &[(&str, FieldType)] = &[
     ("modTasksDialogDelay", FieldType::Number),
     ("safeMode", FieldType::Boolean),
     ("loggingVerbosity", FieldType::Number),
+    ("showExternalMods", FieldType::Boolean),
+    ("externalModsUnavailable", FieldType::Boolean),
     ("engine.loggingVerbosity", FieldType::Number),
     ("engine.include", FieldType::StringArray),
     ("engine.exclude", FieldType::StringArray),
@@ -43,6 +45,14 @@ pub const APP_SETTINGS_SCHEMA: &[(&str, FieldType)] = &[
     ("engine.injectIntoIncompatiblePrograms", FieldType::Boolean),
     ("engine.injectIntoGames", FieldType::Boolean),
 ];
+
+/// The settings `get` lists and `set` refuses: derived by the core, and in no
+/// patch.
+const READ_ONLY_APP_SETTINGS: &[&str] = &["externalModsUnavailable"];
+
+pub fn is_read_only(key: &str) -> bool {
+    READ_ONLY_APP_SETTINGS.contains(&key)
+}
 
 /// The declared type of `key`, or `None` if it is not an app setting.
 pub fn field_type(key: &str) -> Option<FieldType> {
@@ -105,6 +115,8 @@ mod tests {
             Some(FieldType::Boolean)
         );
         assert_eq!(field_type("nope"), None);
+        assert!(is_read_only("externalModsUnavailable"));
+        assert!(!is_read_only("showExternalMods"));
     }
 
     #[test]

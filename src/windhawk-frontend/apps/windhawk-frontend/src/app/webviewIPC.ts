@@ -5,6 +5,7 @@ import { promptDevToolsInstall } from './devToolsInstall';
 import { isWireError, surfaceWireError, type WireError } from './feedback';
 import {
   WEBVIEW_IPC_CONTRACT_VERSION,
+  isExternalModId,
   isValidSuppression,
   type CancelCaptureHotkeyData,
   type CancelCaptureHotkeyReplyData,
@@ -60,6 +61,7 @@ import {
   type GetRepositoryModSourceDataData,
   type GetRepositoryModSourceDataReplyData,
   type GetRepositoryModsReplyData,
+  type GetRunAtStartupReplyData,
   type HotkeyCaptureProgressEventData,
   type ImportUserDataData,
   type ImportUserDataProgressEventData,
@@ -83,6 +85,8 @@ import {
   type SetModUserScopeReplyData,
   type SetNewAppSettingsData,
   type SetNewModConfigData,
+  type SetRunAtStartupData,
+  type SetRunAtStartupReplyData,
   type StartInstallDevToolsReplyData,
   type StartUpdateReplyData,
   type UpdateAppSettingsData,
@@ -202,7 +206,7 @@ function isFromHostWindow(event: MessageEvent) {
  * anything, so the app shows the failure itself. The website build has
  * no host either, but sends nothing to fail and never reaches this.
  */
-function surfaceUnreportedWireError(error: WireError) {
+export function surfaceUnreportedWireError(error: WireError) {
   if (WEBPACK_IS_TAURI || !backendApi) {
     surfaceWireError(error);
   }
@@ -454,6 +458,10 @@ function sendMessageWithReply<
   return { promise, cancel };
 }
 
+// `surfacesOwnErrors`: the command's caller decides which of its failures are
+// worth telling, and tells them through surfaceUnreportedWireError.
+type ReplyHookOptions = { surfacesOwnErrors?: boolean };
+
 /**
  * The effects a reply has on the app itself, before it reaches the caller.
  *
@@ -461,8 +469,8 @@ function sendMessageWithReply<
  * result or ignores it:
  *
  * - A standard error OBJECT is surfaced once, unless the host showed it already
- *   (see surfaceUnreportedWireError). startUpdate's error STRING is left to its own
- *   modal.
+ *   (see surfaceUnreportedWireError) or the caller surfaces its own.
+ *   startUpdate's error STRING is left to its own modal.
  * - `uiMissing` says the development tools are not on the machine, so the command
  *   did not run and there is nothing to report as failed: the app offers to install
  *   them instead, the way the launch entry points do for the same flag.
@@ -471,12 +479,15 @@ function sendMessageWithReply<
  * carries null details, which a caller that only applies details ignores, while one
  * sequencing its next install off the reply would otherwise wait forever.
  */
-function applyReplyEffects<TReply>(reply: TReply) {
+function applyReplyEffects<TReply>(
+  reply: TReply,
+  { surfacesOwnErrors = false }: ReplyHookOptions = {}
+) {
   const { error, uiMissing } = reply as {
     error?: unknown;
     uiMissing?: boolean;
   };
-  if (isWireError(error)) {
+  if (isWireError(error) && !surfacesOwnErrors) {
     surfaceUnreportedWireError(error);
   }
   if (uiMissing) {
@@ -515,7 +526,7 @@ export type RequestResult<TReply> =
 function usePostMessageWithReply<
   TPostMessage extends Record<string, unknown>,
   TReply
->(eventName: string) {
+>(eventName: string, { surfacesOwnErrors = false }: ReplyHookOptions = {}) {
   if (WEBPACK_IS_WEBSITE) {
     throw new Error(
       `usePostMessageWithReply("${eventName}") must not be called in browser mode`
@@ -554,7 +565,7 @@ function usePostMessageWithReply<
 
       try {
         const reply = await promise;
-        applyReplyEffects(reply);
+        applyReplyEffects(reply, { surfacesOwnErrors });
         return { status: 'reply', data: reply };
       } catch (error) {
         // Cancellation is expected behavior: the hook unmounted with the request
@@ -570,7 +581,7 @@ function usePostMessageWithReply<
         }
       }
     },
-    [eventName]
+    [eventName, surfacesOwnErrors]
   );
 
   return { postMessage, pending };
@@ -607,12 +618,15 @@ function usePostMessageWithReplyWithMockDev<
   TReply
 >(
   eventName: string,
-  mockDataSelector: (mockData: MockDataRegistry, request: TPostMessage) => TReply
+  mockDataSelector: (mockData: MockDataRegistry, request: TPostMessage) => TReply,
+  { surfacesOwnErrors = false }: ReplyHookOptions = {}
 ) {
   const { isMockMode, mockData } = useMockContext();
 
   // Always call the real hook to maintain hook order (even if we won't use it)
-  const realResult = usePostMessageWithReply<TPostMessage, TReply>(eventName);
+  const realResult = usePostMessageWithReply<TPostMessage, TReply>(eventName, {
+    surfacesOwnErrors,
+  });
 
   // Mock mode: create a simulated IPC call (always create it to maintain hook order)
   const mockPostMessage = useCallback(
@@ -669,7 +683,7 @@ function usePostMessageWithReplyWithMockDev<
           // scenario's failure reply reaches the app the way a real one does -
           // and with no host to have reported it, the notification is raised
           // here.
-          applyReplyEffects(mockReply);
+          applyReplyEffects(mockReply, { surfacesOwnErrors });
           // The caller's own answer: a consumer awaiting its request has to
           // settle here as it does against a host, or it hangs in the browser
           // preview.
@@ -677,7 +691,7 @@ function usePostMessageWithReplyWithMockDev<
         }, delay);
       });
     },
-    [eventName, mockData, mockDataSelector]
+    [eventName, mockData, mockDataSelector, surfacesOwnErrors]
   );
 
   // If we're not in mock mode, use real IPC
@@ -698,8 +712,8 @@ function usePostMessageWithReplyWithMockDev<
 function usePostMessageWithReplyWithMockProd<
   TPostMessage extends Record<string, unknown>,
   TReply
->(eventName: string, _mockDataSelector: unknown) {
-  return usePostMessageWithReply<TPostMessage, TReply>(eventName);
+>(eventName: string, _mockDataSelector: unknown, options?: ReplyHookOptions) {
+  return usePostMessageWithReply<TPostMessage, TReply>(eventName, options);
 }
 /// #endif
 
@@ -742,7 +756,7 @@ export function useInstallMod() {
   // A mock install always succeeds, reporting the mod at the version of the
   // source it was handed - not at the one on offer, which would have installing
   // an older version report the newest - and with the config a fresh install
-  // carries.
+  // carries. An external mod's source is the revision its catalog entry lists.
   const selector = useCallback(
     (mockData: MockDataRegistry, request: InstallModData) => ({
       modId: request.modId,
@@ -757,7 +771,10 @@ export function useInstallMod() {
           ...mockData.newModConfig,
           disabled: !!request.disabled,
           loggingEnabled: !!request.loggingEnabled,
-        }
+        },
+        isExternalModId(request.modId)
+          ? mockData.repositoryMods[request.modId]?.repository.source?.sha256
+          : undefined
       ),
     }),
     []
@@ -1061,10 +1078,12 @@ export function useGetRepositoryModSourceData() {
 }
 
 export function useGetModVersions() {
+  // An external mod has no versions to choose from, which the hosts answer
+  // without asking the core.
   const selector = useCallback(
     (mockData: MockDataRegistry, request: GetModVersionsData) => ({
       modId: request.modId,
-      versions: mockData.modVersions,
+      versions: isExternalModId(request.modId) ? [] : mockData.modVersions,
     }),
     []
   );
@@ -1095,12 +1114,22 @@ export function useGetAppSettings() {
 
 export function useUpdateAppSettings() {
   // The reply echoes the settings that were asked for, which is what the caller
-  // merges into its view of them.
+  // merges into its view of them. Turning external mods on where the option is
+  // not offered is refused, in the core's words.
   const selector = useCallback(
-    (mockData: MockDataRegistry, request: UpdateAppSettingsData) => ({
-      appSettings: request.appSettings,
-      succeeded: true,
-    }),
+    (mockData: MockDataRegistry, request: UpdateAppSettingsData) =>
+      request.appSettings.showExternalMods &&
+      mockData.appSettings.externalModsUnavailable
+        ? {
+            appSettings: request.appSettings,
+            succeeded: false,
+            error: {
+              code: 'INVALID_REQUEST',
+              message:
+                'Cannot turn on showExternalMods: the option is not available on this machine',
+            },
+          }
+        : { appSettings: request.appSettings, succeeded: true },
     []
   );
   const result = usePostMessageWithReplyWithMock<
@@ -1110,6 +1139,52 @@ export function useUpdateAppSettings() {
   return {
     updateAppSettings: result.postMessage,
     updateAppSettingsPending: result.pending,
+  };
+}
+
+// Whether this copy starts when the user signs in, through a shortcut in the
+// Startup folder; only a portable copy offers it, and the reply says so. It is
+// read again each time the window comes back, so the caller tells of a failure
+// that lasts once rather than at every read.
+export function useGetRunAtStartup() {
+  const selector = useCallback(
+    (mockData: MockDataRegistry) => ({
+      available: mockData.runAtStartup.available,
+      enabled: mockData.runAtStartup.enabled,
+    }),
+    []
+  );
+  const result = usePostMessageWithReplyWithMock<
+    NoData,
+    GetRunAtStartupReplyData
+  >('getRunAtStartup', selector, { surfacesOwnErrors: true });
+  return {
+    getRunAtStartup: result.postMessage,
+    getRunAtStartupPending: result.pending,
+  };
+}
+
+// Creates the startup shortcut or deletes it. Enabling over another copy's
+// shortcut answers with the file it runs, and writes nothing until it is asked
+// again with `replace`.
+export function useSetRunAtStartup() {
+  const selector = useCallback(
+    (mockData: MockDataRegistry, request: SetRunAtStartupData) => {
+      const { enabled, otherTarget } = mockData.runAtStartup;
+      if (request.enabled && otherTarget !== null && !request.replace) {
+        return { enabled, succeeded: false, conflictPath: otherTarget };
+      }
+      return { enabled: request.enabled, succeeded: true };
+    },
+    []
+  );
+  const result = usePostMessageWithReplyWithMock<
+    SetRunAtStartupData,
+    SetRunAtStartupReplyData
+  >('setRunAtStartup', selector);
+  return {
+    setRunAtStartup: result.postMessage,
+    setRunAtStartupPending: result.pending,
   };
 }
 

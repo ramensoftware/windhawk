@@ -7,7 +7,7 @@
 //! through `services::profile`, the profile's only writer.
 
 use serde_json::Value;
-use windhawk_core_domain::{ModId, Profile};
+use windhawk_core_domain::{ModId, ModKind, Profile};
 use windhawk_core_protocol::{
     GetModReviewVotesParams, RetractModReviewVoteParams, ReviewVoteDto, ReviewVotesResult,
     VoteModReviewParams,
@@ -20,15 +20,19 @@ use crate::services::wire::to_value_result;
 use crate::session::SessionInner;
 
 /// A `local@` mod is nobody's copy of a repository mod: it has no reviews to
-/// vote on, and the profile takes care never to hold an entry for one.
+/// vote on, and the profile takes care never to hold an entry for one. An
+/// `external@` mod has no reviews either: only a rating, since the code under
+/// review keeps changing.
 fn check_repository_mod(command: &str, mod_id: &str) -> Result<(), CoreError> {
     check_storage_id(command, "modId", mod_id)?;
-    if ModId::str_is_local(mod_id) {
-        return Err(CoreError::invalid_request(format!(
-            "{command}: a local mod ({mod_id:?}) has no reviews"
-        )));
-    }
-    Ok(())
+    let kind = match ModId::str_kind(mod_id) {
+        ModKind::Repository => return Ok(()),
+        ModKind::Local => "a local",
+        ModKind::External => "an external",
+    };
+    Err(CoreError::invalid_request(format!(
+        "{command}: {kind} mod ({mod_id:?}) has no reviews"
+    )))
 }
 
 /// The server's review ids start at 1.

@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Number, Value};
 use windhawk_core_domain::{
-    self as domain, DEFAULT_LANGUAGE, FlatSettingType, ModId, SettingItem,
+    self as domain, DEFAULT_LANGUAGE, FlatSettingType, ModId, ModKind, SettingItem,
     extract_initial_settings_for_engine,
     user_data::{ArchiveMod, ArchiveModConfig, FORMAT_TAG, UserDataArchive},
 };
@@ -188,7 +188,9 @@ fn export_mod(
     entry: &InstalledModListEntry,
     warnings: &mut Vec<ExportWarning>,
 ) -> Result<Option<ArchiveMod>, CoreError> {
-    let is_local = ModId::str_is_local(id);
+    // A local mod's source exists nowhere else, and an external mod's URL may
+    // be gone, or name another revision, by the time the archive is restored.
+    let source_embedded = ModId::str_kind(id) != ModKind::Repository;
     let version = installed_version(entry);
     if version.is_empty() {
         warnings.push(warn(
@@ -201,17 +203,17 @@ fn export_mod(
 
     let (want_settings, want_config) = facet_toggles(selection, id);
     // A repository mod's source embeds only under an offline export; a local
-    // mod's source is always embedded (it exists nowhere else). The source is
-    // read locally whenever settings are selected, to canonicalize against its
-    // declared types, even when it is not embedded.
-    let embed = is_local || offline;
+    // or external mod's source is always embedded. The source is read locally
+    // whenever settings are selected, to canonicalize against its declared
+    // types, even when it is not embedded.
+    let embed = source_embedded || offline;
     let need_source = embed || want_settings;
     let mut source_text = None;
     if need_source {
         match read_source(session, id)? {
             SourceRead::Text(text) => source_text = Some(text),
             SourceRead::Unusable(cause) => {
-                if is_local {
+                if source_embedded {
                     warnings.push(warn(
                         id,
                         format!("the mod's source {cause}, so it was not exported"),
@@ -290,7 +292,10 @@ fn global_config(session: &SessionInner, id: &str) -> Result<Option<ModConfig>, 
 
 /// The mod's runtime settings, canonicalized to the source-declared types and
 /// emitted in the source's flattened declaration order, or `None` (with a
-/// warning) when the source is missing or will not parse.
+/// warning) when the source is missing or will not parse. A mod that declares
+/// settings yields a map even when it is empty: it restores every list empty,
+/// where an omitted one restores the defaults. A mod that declares none yields
+/// `None`, which also makes `inspect` report the facet as absent.
 fn canonical_settings(
     session: &SessionInner,
     language: &str,
@@ -305,6 +310,9 @@ fn canonical_settings(
     match domain::extract_initial_settings(source, language) {
         Ok(items) => {
             let items = items.unwrap_or_default();
+            if items.is_empty() {
+                return Ok(None);
+            }
             // Under the keyed Mod read lock (as the getModSettings dispatch
             // would take), so a concurrent setModSettings - which replaces the
             // section one value at a time - cannot be seen half-done.
@@ -313,16 +321,7 @@ fn canonical_settings(
                 let _guard = mod_lock.read().unwrap_or_else(|e| e.into_inner());
                 read_mod_settings_in(session, id, ConfigTarget::Global)?
             };
-            let settings = canonicalize_settings(&items, &raw);
-            // An empty map (nothing stored, or every stored key stale and
-            // dropped) carries nothing, so omit it rather than emitting an empty
-            // `settings` object. `None` also makes `inspect` report the facet as
-            // absent, consistent with the archive.
-            if settings.as_object().is_some_and(Map::is_empty) {
-                Ok(None)
-            } else {
-                Ok(Some(settings))
-            }
+            Ok(Some(canonicalize_settings(&items, &raw)))
         }
         Err(_) => {
             warnings.push(warn(
@@ -497,8 +496,9 @@ fn project_user_owned_config(config: &ModConfig) -> ArchiveModConfig {
 }
 
 /// Project the full app settings through the archive allowlist: an
-/// `AppSettingsPatch` carrying every allowlisted field and NONE of the two
-/// excluded ones (`safeMode`, `disableRunUIScheduledTask`). An allowlist, so a
+/// `AppSettingsPatch` carrying every allowlisted field and NONE of the
+/// excluded ones (`safeMode`, `disableRunUIScheduledTask`, and the
+/// external-mods option and its availability). An allowlist, so a
 /// future app setting is excluded from the archive by default. The result
 /// decodes as an `AppSettingsPatch` on import, so the same shape produces and
 /// consumes it.
@@ -523,6 +523,11 @@ fn project_app_settings(app: &AppSettings) -> Result<Value, CoreError> {
         // safeMode: excluded (a transient troubleshooting toggle).
         safe_mode: _,
         logging_verbosity,
+        // showExternalMods: excluded (a per-machine opt-in, taken after a
+        // warning the archive cannot give).
+        show_external_mods: _,
+        // externalModsUnavailable: excluded (derived, and in no patch).
+        external_mods_unavailable: _,
         engine,
     } = app;
     let EngineSettings {
@@ -546,6 +551,7 @@ fn project_app_settings(app: &AppSettings) -> Result<Value, CoreError> {
         mod_tasks_dialog_delay: Some(*mod_tasks_dialog_delay),
         safe_mode: None,
         logging_verbosity: Some(*logging_verbosity),
+        show_external_mods: None,
         engine: Some(EngineSettingsPatch {
             logging_verbosity: Some(*engine_logging_verbosity),
             include: Some(include.clone()),
@@ -591,6 +597,7 @@ fn manifest_to_protocol(manifest: domain::user_data::ArchiveManifest) -> UserDat
             .map(|m| ManifestModEntry {
                 mod_id: m.mod_id,
                 is_local: m.is_local,
+                is_external: m.is_external,
                 version: m.version,
                 name: m.name,
                 has_source: m.has_source,
@@ -650,12 +657,13 @@ pub fn prepare_import(session: &Arc<SessionInner>, params: Value) -> Result<Prep
     }
 
     // The archived app-settings patch, decoded once and re-projected through
-    // the export allowlist: the two fields the format never carries
-    // (`safeMode`, `disableRunUIScheduledTask`) are stripped, so a hand-edited
-    // archive cannot flip them - `safeMode` would silently disable the whole
-    // engine on restore, and the scheduled-task field is rejected outright by
-    // portable-mode `applyAppSettings`. Import applies exactly the fields the
-    // allowlist carries.
+    // the export allowlist: the fields the format never carries (`safeMode`,
+    // `disableRunUIScheduledTask`, `showExternalMods`) are stripped, so a
+    // hand-edited archive cannot flip them - `safeMode` would silently disable
+    // the whole engine on restore, the scheduled-task field is rejected
+    // outright by portable-mode `applyAppSettings`, and `showExternalMods`
+    // would opt the machine in without its warning. Import applies exactly the
+    // fields the allowlist carries.
     let app_settings = if params.selection.app_settings {
         match &archive.app_settings {
             Some(value) => {
@@ -679,13 +687,28 @@ pub fn prepare_import(session: &Arc<SessionInner>, params: Value) -> Result<Prep
     // install-dev-tools prompt, the CLI exits env-invalid - rather than applying the
     // app settings and then failing every local compile per mod. A selected mod
     // compiles locally when the import forces it (offline / --no-precompiled), when
-    // the effective `alwaysCompileModsLocally` is on, or because it is a local mod
-    // (which has no precompiled build anywhere). An app-settings-only import (no mods)
-    // compiles nothing, so it is never gated.
+    // the effective `alwaysCompileModsLocally` is on, or because it is a local or an
+    // external mod (which has no precompiled build anywhere) - an external one only
+    // while the option is on, since the import skips it otherwise. An
+    // app-settings-only import (no mods) compiles nothing, so it is never gated.
+    let show_external = mods
+        .iter()
+        .any(|planned| ModId::str_is_external(&planned.archive.mod_id))
+        && {
+            let _guard = session
+                .app_settings_lock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            app_settings::show_external_mods(session)?
+        };
     let will_compile_locally = !mods.is_empty()
         && (mods
             .iter()
-            .any(|planned| ModId::str_is_local(&planned.archive.mod_id))
+            .any(|planned| match ModId::str_kind(&planned.archive.mod_id) {
+                ModKind::Local => true,
+                ModKind::External => show_external,
+                ModKind::Repository => false,
+            })
             || params.options.offline
             || params.options.no_precompiled
             || import_uses_local_compile(session, app_settings.as_ref())?);
@@ -796,6 +819,8 @@ fn strip_excluded_app_settings(patch: AppSettingsPatch) -> AppSettingsPatch {
         // safeMode: excluded (a transient troubleshooting toggle).
         safe_mode: _,
         logging_verbosity,
+        // showExternalMods: excluded (a per-machine opt-in).
+        show_external_mods: _,
         engine,
     } = patch;
     AppSettingsPatch {
@@ -811,6 +836,7 @@ fn strip_excluded_app_settings(patch: AppSettingsPatch) -> AppSettingsPatch {
         mod_tasks_dialog_delay,
         safe_mode: None,
         logging_verbosity,
+        show_external_mods: None,
         engine: engine.map(strip_excluded_engine_settings),
     }
 }
@@ -924,26 +950,40 @@ fn import_body(
         ctx.check_canceled()?;
         let mod_id = planned.archive.mod_id.clone();
 
-        // Conflict policy: skip an already-installed mod under `skip`. The
-        // existence read runs under the keyed Mod read lock (as the
-        // getModConfig dispatch would take); a read FAILURE fails this mod
-        // rather than being treated as "not installed" - that would silently
-        // convert the user's `skip` into an overwrite.
+        // An external mod is installed only where the user took the option, and
+        // its warning, on this machine; the archive is no way around either.
+        if ModId::str_is_external(&mod_id) && !app.show_external_mods {
+            outcomes.push(emit_outcome(
+                ctx,
+                &mod_id,
+                index,
+                total,
+                ImportModStatus::Skipped,
+                Some("external mods are turned off on this machine (showExternalMods)".to_owned()),
+            ));
+            continue;
+        }
+
+        // Conflict policy: skip an already-installed mod under `skip`, or one
+        // whose family member is installed, which the install would refuse to
+        // put beside it. A read FAILURE fails this mod rather than being
+        // treated as "not installed" - that would silently convert the user's
+        // `skip` into an overwrite.
         if plan.options.on_conflict == ConflictPolicy::Skip {
-            let installed = {
-                let mod_lock = session.mod_lock(&mod_id);
-                let _guard = mod_lock.read().unwrap_or_else(|e| e.into_inner());
-                read_mod_config(session, &mod_id)
-            };
-            match installed {
-                Ok(Some(_)) => {
+            match installed_conflict(session, &mod_id) {
+                Ok(Some(installed)) => {
+                    let reason = if installed == mod_id {
+                        "already installed (--on-conflict skip)".to_owned()
+                    } else {
+                        format!("{installed} is installed (--on-conflict skip)")
+                    };
                     outcomes.push(emit_outcome(
                         ctx,
                         &mod_id,
                         index,
                         total,
                         ImportModStatus::Skipped,
-                        Some("already installed (--on-conflict skip)".to_owned()),
+                        Some(reason),
                     ));
                     continue;
                 }
@@ -1004,6 +1044,26 @@ fn import_body(
     )
 }
 
+/// The installed mod an import of `mod_id` conflicts with: `mod_id` itself, else
+/// the other member of its family. Each read runs under that mod's keyed read
+/// lock, as the getModConfig dispatch would take it.
+fn installed_conflict(
+    session: &Arc<SessionInner>,
+    mod_id: &str,
+) -> Result<Option<String>, CoreError> {
+    for id in std::iter::once(mod_id.to_owned()).chain(ModId::str_family_member(mod_id)) {
+        let installed = {
+            let mod_lock = session.mod_lock(&id);
+            let _guard = mod_lock.read().unwrap_or_else(|e| e.into_inner());
+            read_mod_config(session, &id)?
+        };
+        if installed.is_some() {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
 /// Install one mod PARKED, then restore its settings and config to the clean
 /// baseline. Returns `Ok(())` on success; an `Err` is either a cancel (the
 /// caller propagates it) or a real per-mod failure (the caller records it and
@@ -1017,10 +1077,10 @@ fn import_one_mod(
 ) -> Result<(), CoreError> {
     let m = &planned.archive;
     let mod_id = m.mod_id.as_str();
-    let is_local = ModId::str_is_local(mod_id);
+    let kind = ModId::str_kind(mod_id);
 
-    // Source: the embedded copy (a local mod always, a repository mod under an
-    // offline export), otherwise fetched by id + version for a reference-only
+    // Source: the embedded copy (a local or external mod always, a repository
+    // mod under an offline export), otherwise fetched by id + version for a reference-only
     // repository mod (offline was already refused at prepare).
     let source = match m.source.as_deref().filter(|s| !s.is_empty()) {
         Some(source) => source.to_owned(),
@@ -1049,16 +1109,16 @@ fn import_one_mod(
 
     // Install parked: `disabled`/`loggingEnabled` are pinned OFF whatever the
     // archive records, so the mod does not go live until the final config patch.
-    // A local mod has no precompiled DLL in any repository, so it ALWAYS compiles
-    // locally regardless of the compile-vs-download decision.
+    // A local or external mod has no precompiled DLL in any repository, so it
+    // ALWAYS compiles locally regardless of the compile-vs-download decision.
     let install_params = InstallModParams {
         storage_id: mod_id.to_owned(),
         source: source.clone(),
         metadata,
         disabled: Some(true),
         logging_enabled: Some(false),
-        compile_locally: compile_locally || is_local,
-        track_in_profile: !is_local,
+        compile_locally: compile_locally || kind != ModKind::Repository,
+        track_in_profile: kind != ModKind::Local,
         pch_folder: None,
         rename_from_storage_id: None,
     };
@@ -1067,14 +1127,17 @@ fn import_one_mod(
     // Settings restore (AFTER install, so the install migration's own seeding
     // does not clobber it): the source's declared defaults overlaid with the
     // archived values (archive wins per key) when settings are selected, else the
-    // defaults alone. A clean baseline written wholesale (the write replaces
+    // defaults alone. Lists are taken from the archive whole: a list's length is
+    // the set of indices present, so a default entry kept past the archived ones
+    // would lengthen it. A clean baseline written wholesale (the write replaces
     // the section's values), not a merge with the target's prior settings.
-    let mut settings = extract_initial_settings_for_engine(&source, !is_local)
+    let mut settings = extract_initial_settings_for_engine(&source, kind != ModKind::Local)
         .map(|items| engine_items_to_map(items.unwrap_or_default()))
         .map_err(|e| CoreError::internal(e.to_string()))?;
     if planned.want_settings
         && let Some(Value::Object(archived)) = &m.settings
     {
+        settings.retain(|key, _| !key.contains('['));
         for (key, value) in archived {
             settings.insert(key.clone(), value.clone());
         }

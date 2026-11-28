@@ -18,6 +18,23 @@ const PageButton = styled(Button)`
   color: var(--whui-text-secondary);
 `;
 
+// Opens a page in a new browser tab: an icon, named by its tooltip.
+export function OpenInBrowserButton({ url, label }: { url: string; label: string }) {
+  return (
+    <Tooltip title={label} placement="bottom">
+      <PageButton
+        type="text"
+        size="small"
+        icon={<FontAwesomeIcon icon={faArrowUpRightFromSquare} />}
+        href={url}
+        target="_blank"
+        aria-label={label}
+        data-testid="mod-details-open-in-browser"
+      />
+    </Tooltip>
+  );
+}
+
 interface Props {
   modId: string;
   // What a share names the page by.
@@ -55,17 +72,7 @@ export function ModPageButtons({ modId, modName, openInBrowser }: Props) {
   return (
     <ModPageButtonsWrapper>
       {openInBrowser && (
-        <Tooltip title={t('modDetails.modLink.openInBrowser')} placement="bottom">
-          <PageButton
-            type="text"
-            size="small"
-            icon={<FontAwesomeIcon icon={faArrowUpRightFromSquare} />}
-            href={url}
-            target="_blank"
-            aria-label={t('modDetails.modLink.openInBrowser')}
-            data-testid="mod-details-open-in-browser"
-          />
-        </Tooltip>
+        <OpenInBrowserButton url={url} label={t('modDetails.modLink.openInBrowser')} />
       )}
       <Tooltip
         title={

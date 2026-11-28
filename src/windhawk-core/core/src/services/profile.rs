@@ -27,7 +27,7 @@ use windhawk_core_protocol::{
 use crate::callbacks::LogLevel;
 use crate::dispatch::{check_storage_id, decode_params};
 use crate::error::CoreError;
-use crate::services::nuke;
+use crate::services::nuke::{self, OfferChange};
 use crate::services::wire::{file_err, to_value_result};
 use crate::session::SessionInner;
 
@@ -243,8 +243,9 @@ pub fn get_profile_watch_info(session: &SessionInner, _params: Value) -> Result<
 
 /// `syncCatalogToProfile`: apply the catalog's nuked flags to the installed mods
 /// it names (`services::nuke`), then record the catalog's latest app and per-mod
-/// versions (an external write, so the watcher forwards it), returning whether
-/// the profile changed.
+/// versions and whether it makes the external-mods option available (an
+/// external write, so the watcher forwards it), returning whether the profile
+/// changed.
 ///
 /// A mod's record comes before any profile write that reflects it, so whoever
 /// that write wakes reads the mod's new state. A cached version is removed
@@ -252,7 +253,9 @@ pub fn get_profile_watch_info(session: &SessionInner, _params: Value) -> Result<
 /// with a configuration, in a read-modify-write of its own under the `Mod` lock
 /// its record took (`nuke::apply_catalog` says why), and for the rest in the
 /// final read-modify-write, which holds no `Mod` lock. A mod whose flag is
-/// malformed is in neither list.
+/// malformed is in neither list. An installed external mod's offer
+/// (`services::external`) is written the first way, and left as it was when
+/// the external catalog did not load.
 pub fn sync_catalog_to_profile(session: &SessionInner, params: Value) -> Result<Value, CoreError> {
     let params: SyncCatalogToProfileParams = decode_params("syncCatalogToProfile", params)?;
     let app_latest = params.catalog.app.version.clone();
@@ -261,34 +264,49 @@ pub fn sync_catalog_to_profile(session: &SessionInner, params: Value) -> Result<
     let mut mod_latest: Vec<(String, String)> = Vec::new();
     let mut flagged: Vec<String> = Vec::new();
     for (id, m) in &params.catalog.mods {
-        match m.nuke_flag(m.metadata.version.as_deref()) {
+        match m.nuke_flag(m.version()) {
             NukeFlag::Flagged(_) => flagged.push(id.clone()),
             // Only catalog mods with a truthy version are recorded (the TS
             // `if (version)` filter).
             NukeFlag::Clear | NukeFlag::Unlisted => {
-                if let Some(version) = m.metadata.version.clone().filter(|v| !v.is_empty()) {
-                    mod_latest.push((id.clone(), version));
+                if let Some(version) = m.version().filter(|v| !v.is_empty()) {
+                    mod_latest.push((id.clone(), version.to_owned()));
                 }
             }
             NukeFlag::Malformed => {}
         }
     }
 
-    let mut offers_removed = false;
-    nuke::apply_catalog(session, &params.catalog.mods, |mod_id| {
-        let removed = read_modify_write(session, true, |profile| {
-            let removed = profile.remove_mod_latest_version(mod_id);
-            (removed, removed)
-        });
-        match removed {
-            Ok(removed) => offers_removed |= removed,
-            Err(e) => session.log(
-                LogLevel::Warn,
-                format!("failed to remove the cached latestVersion of mod '{mod_id}': {e}"),
-            ),
-        }
-    });
+    let mut offers_changed = false;
+    let overridden = params.catalog.overridden_external();
+    nuke::apply_catalog(
+        session,
+        &params.catalog.mods,
+        params
+            .catalog
+            .external_catalog_loaded()
+            .then_some(&overridden),
+        |mod_id, change| {
+            let changed = read_modify_write(session, true, |profile| {
+                let changed = match &change {
+                    OfferChange::ForgetLatestVersion => profile.remove_mod_latest_version(mod_id),
+                    OfferChange::External(Some(offer)) => serde_json::to_value(offer)
+                        .is_ok_and(|offer| profile.set_mod_external_offer(mod_id, offer)),
+                    OfferChange::External(None) => profile.remove_mod_external_offer(mod_id),
+                };
+                (changed, changed)
+            });
+            match changed {
+                Ok(changed) => offers_changed |= changed,
+                Err(e) => session.log(
+                    LogLevel::Warn,
+                    format!("failed to update the cached offer of mod '{mod_id}': {e}"),
+                ),
+            }
+        },
+    );
 
+    let option_unavailable = params.catalog.app.external_mods_unavailable();
     let updated = read_modify_write(session, true, |profile| {
         let changed = profile.update_latest_versions(
             app_latest.as_deref(),
@@ -296,14 +314,14 @@ pub fn sync_catalog_to_profile(session: &SessionInner, params: Value) -> Result<
             app_latest_pre.as_deref(),
             &mod_latest,
             &flagged,
-        );
+        ) | profile.set_app_external_mods_unavailable(option_unavailable);
         (changed, changed)
     })?;
 
     to_value_result(
         "syncCatalogToProfile",
         &SyncCatalogToProfileResult {
-            profile_updated: updated || offers_removed,
+            profile_updated: updated || offers_changed,
         },
     )
 }

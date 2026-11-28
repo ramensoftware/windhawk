@@ -35,9 +35,10 @@ pub(super) fn run(ctx: &BridgeCtx, data: &Value) -> Result<(), DevError> {
     };
     let base_id = parse_bare_id(ctx, &source).ok_or(DevError::MissingId)?;
 
-    // The source's `@id` must equal the mod being forked (the storage id minus the
-    // `local@` scope), matching the extension's guard.
-    let expected = req.mod_id.strip_prefix("local@").unwrap_or(&req.mod_id);
+    // The source's `@id` must equal the mod being forked (the storage id minus its
+    // `local@` or `external@` prefix), matching the extension's guard. A fork of an
+    // external mod is a `local@` copy, as of any other.
+    let expected = crate::commands::bare_mod_id(&req.mod_id);
     if base_id != expected {
         return Err(DevError::IdMismatch {
             expected: expected.to_owned(),

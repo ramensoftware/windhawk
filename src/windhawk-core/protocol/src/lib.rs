@@ -39,10 +39,10 @@ pub use parse_mod_source::{
     ModMetadata, ParseModSourceParams, ParsedModSource, ParsedModSourceErrors, SettingConditions,
 };
 pub use profile::{
-    AppUpdateStatus, CatalogForProfileSync, CatalogModForSync, GetInstalledModDetailsParams,
-    InstalledModListEntry, ListInstalledModsParams, ListInstalledModsResult, ModLoadError,
-    NukeFlag, ProfileWatchInfo, SetModRatingParams, SyncCatalogToProfileParams,
-    SyncCatalogToProfileRequest, SyncCatalogToProfileResult,
+    AppUpdateStatus, CatalogForProfileSync, CatalogModForSync, ExternalOffer,
+    GetInstalledModDetailsParams, InstalledModListEntry, ListInstalledModsParams,
+    ListInstalledModsResult, ModLoadError, NukeFlag, ProfileWatchInfo, SetModRatingParams,
+    SyncCatalogToProfileParams, SyncCatalogToProfileRequest, SyncCatalogToProfileResult,
 };
 pub use repo::{
     FetchCatalogParams, FetchModVersionsParams, FetchRepoModSourceParams, ModVersionInfo,

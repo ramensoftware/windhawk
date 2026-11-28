@@ -1,5 +1,5 @@
 //! Flag construction: the clang++ argument builder for a compile target, the
-//! `compilerOptions` splitter, the per-mod backward-compatibility includes, the
+//! `compilerOptions` splitter, the per-mod backward-compatibility flags, the
 //! shared `WH_*` macro-define tail, the version->hex transform, and the editor
 //! `getCompileFlags` producer. `flags` is the single owner of the flag-fragment
 //! vocabulary (`STD_CPP`/`WINDOWS_VERSION_DEFINES`/`FP_EXCEPTION_MAYTRAP`); `pch`
@@ -115,8 +115,8 @@ pub(super) fn parse_compiler_options(options: Option<&str>) -> Vec<String> {
     out
 }
 
-/// The per-(modId, version) backward-compatibility `-include` flags some
-/// historical mod versions need to compile under the current toolchain (the TS
+/// The per-(modId, version) backward-compatibility flags some published mod
+/// versions need to compile under the current toolchain and headers (the TS
 /// `backwardCompatibilityFlags`). Keyed on the `<id>\n<version>` string.
 fn backward_compatibility_flags(key: &str) -> Vec<&'static str> {
     let mut flags = Vec::new();
@@ -137,6 +137,15 @@ fn backward_compatibility_flags(key: &str) -> Vec<&'static str> {
         "ce-disable-process-button-flashing\n1.0.1" | "windows-7-clock-spacing\n1.0.0"
     ) {
         flags.extend(["-include", "vector"]);
+    }
+    // Callbacks defined with a return type other than the one `windhawk_api.h`
+    // declares. The engine ignores the return value of these callbacks, so the
+    // mods work as compiled.
+    if matches!(
+        key,
+        "explorer-toolbar-links-item\n1.1.1" | "hide-titlebar-elements\n1.0"
+    ) {
+        flags.push("-DWH_NO_CALLBACK_PROTOTYPES");
     }
     flags
 }
@@ -310,7 +319,7 @@ pub(super) fn pch_compiler_options(options: &[String]) -> Vec<String> {
 /// for the one historical incompatible mod), the `WH_*` macros, the engine
 /// import library, the source-on-stdin marker, the per-target `-o`, then the
 /// mod's own compiler options (bar an output redirect) and the per-mod
-/// backward-compatibility includes. Pure, so the special cases are unit-tested
+/// backward-compatibility flags. Pure, so the special cases are unit-tested
 /// without spawning clang.
 pub(super) fn build_compile_args(
     spec: &CompileSpec,
@@ -487,6 +496,14 @@ mod tests {
         assert_eq!(
             backward_compatibility_flags("windows-7-clock-spacing\n1.0.0"),
             ["-include", "vector"]
+        );
+        assert_eq!(
+            backward_compatibility_flags("explorer-toolbar-links-item\n1.1.1"),
+            ["-DWH_NO_CALLBACK_PROTOTYPES"]
+        );
+        assert_eq!(
+            backward_compatibility_flags("hide-titlebar-elements\n1.0"),
+            ["-DWH_NO_CALLBACK_PROTOTYPES"]
         );
         // A version that does not match a special case keeps the flags off,
         // including a same-id different-version mod.

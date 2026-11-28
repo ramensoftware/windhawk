@@ -11,10 +11,12 @@
  * same mod reads the same way wherever it is shown.
  */
 
-import { isLocalModId } from '@app/utils';
+import { isExternalModId, isLocalModId } from '@app/utils';
 import {
+  externalUpdateOffer,
   parseSuppression,
   suppressesUpdateOffer,
+  type ExternalOffer,
   type ModConfig,
   type ModMetadata,
 } from '@app/webviewIPCMessages';
@@ -98,7 +100,69 @@ export function resolveUpdateOffer({
     : { kind: 'none' };
 }
 
-// The rule above over an installed mod, which holds all three of its terms, and
+// The same answer for an external mod, which has no repository version to be
+// compared against: the offer the host's catalog sync cached for it, through the
+// contract's rule. Refused where a stored suppression covers an offer the rule
+// would otherwise make, or stands with none to cover.
+export function resolveExternalUpdateOffer({
+  offer,
+  sourceSha256,
+  storedSuppression,
+}: {
+  offer: ExternalOffer | undefined;
+  sourceSha256: string | undefined;
+  storedSuppression: string | null | undefined;
+}): UpdateOffer {
+  const stored = storedSuppression ?? '';
+  const standing = externalUpdateOffer(offer, sourceSha256, stored);
+  if (standing) {
+    return { kind: 'standing', version: standing.version };
+  }
+  return parseSuppression(stored)
+    ? {
+        kind: 'refused',
+        version: externalUpdateOffer(offer, sourceSha256, '')?.version ?? null,
+      }
+    : { kind: 'none' };
+}
+
+type InstalledModOfferTerms = {
+  metadata: ModMetadata | null;
+  config: ModConfig | null;
+  latestVersion: string | null;
+  sourceSha256?: string;
+  externalOffer?: ExternalOffer;
+};
+
+// The offer an external mod is being made, or null for one it is not and for
+// every other mod.
+export function standingExternalOffer(
+  modId: string,
+  mod: InstalledModOfferTerms
+): ExternalOffer | null {
+  return isExternalModId(modId)
+    ? externalUpdateOffer(
+        mod.externalOffer,
+        mod.sourceSha256,
+        mod.config?.updatesDisabledForVersion ?? ''
+      )
+    : null;
+}
+
+// Whether the repository holds something other than the installed copy of a mod,
+// whether or not a stored suppression holds the offer of it off: a version other
+// than the installed one, or for an external mod, the offer the host cached.
+export function repositoryOffersOther(
+  modId: string,
+  mod: InstalledModOfferTerms
+): boolean {
+  return isExternalModId(modId)
+    ? externalUpdateOffer(mod.externalOffer, mod.sourceSha256, '') !== null
+    : compareToRepository(mod.metadata?.version, mod.latestVersion).kind ===
+        'offered';
+}
+
+// The rules above over an installed mod, which holds all of their terms, and
 // answering only whether an update is waiting - which is what a screen showing a
 // badge, a count or a filter has to know.
 //
@@ -109,14 +173,15 @@ export function resolveUpdateOffer({
 // can act on, and every caller here would need the same guard of its own.
 export function modHasUpdateOnOffer(
   modId: string,
-  mod: {
-    metadata: ModMetadata | null;
-    config: ModConfig | null;
-    latestVersion: string | null;
-  }
+  mod: InstalledModOfferTerms
 ): boolean {
+  if (isLocalModId(modId)) {
+    return false;
+  }
+  if (isExternalModId(modId)) {
+    return standingExternalOffer(modId, mod) !== null;
+  }
   return (
-    !isLocalModId(modId) &&
     resolveUpdateOffer({
       installedVersion: mod.metadata?.version,
       repositoryVersion: mod.latestVersion,

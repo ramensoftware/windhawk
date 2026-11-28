@@ -15,6 +15,7 @@ use std::time::Instant;
 use serde_json::{Map, Number, Value};
 use windhawk_core_domain::{
     ModId, extract_initial_settings_for_engine, extract_metadata, is_valid_flat_key,
+    revision_sha256,
 };
 use windhawk_core_ports::{Files, SettingsTree, TreeLocation, TreeValue};
 use windhawk_core_protocol::{
@@ -851,7 +852,7 @@ const NOT_UTF8: &str = "source file is not valid UTF-8";
 /// file that is not valid UTF-8 maps to `IO_FAILED`. `#[track_caller]` with
 /// direct `Err`s, so an error's origin is the command that read the source.
 #[track_caller]
-fn read_mod_source(session: &SessionInner, mod_id: &str) -> Result<String, CoreError> {
+pub(crate) fn read_mod_source(session: &SessionInner, mod_id: &str) -> Result<String, CoreError> {
     let path = session.storage().mod_source_file(mod_id);
     match session.deps().files.read(&path) {
         Ok(bytes) => match decode_mod_source(bytes) {
@@ -896,12 +897,27 @@ pub fn get_mod_default_settings(session: &SessionInner, params: Value) -> Result
 pub fn does_mod_exist(session: &SessionInner, params: Value) -> Result<Value, CoreError> {
     let params: ModIdParams = decode_params("doesModExist", params)?;
     check_storage_id("doesModExist", "modId", &params.mod_id)?;
-    let source_exists = session
+    let exists =
+        does_source_exist(session, &params.mod_id) || does_config_exist(session, &params.mod_id)?;
+    Ok(Value::Bool(exists))
+}
+
+/// Whether a mod has a stored source file (the TS `doesSourceExist`).
+pub(crate) fn does_source_exist(session: &SessionInner, mod_id: &str) -> bool {
+    session
         .deps()
         .files
-        .exists(&session.storage().mod_source_file(&params.mod_id));
-    let exists = source_exists || does_config_exist(session, &params.mod_id)?;
-    Ok(Value::Bool(exists))
+        .exists(&session.storage().mod_source_file(mod_id))
+}
+
+/// What the scan of the mods-source directory found: each parsed source's
+/// metadata, an external mod's revision hash beside it, and the sources that
+/// failed.
+#[derive(Default)]
+struct InstalledSources {
+    metadata: BTreeMap<String, ModMetadata>,
+    revisions: BTreeMap<String, String>,
+    load_errors: Vec<ModLoadError>,
 }
 
 /// Scan the mods-source directory and extract each mod's metadata (the TS
@@ -912,16 +928,15 @@ pub fn does_mod_exist(session: &SessionInner, params: Value) -> Result<Value, Co
 fn get_metadata_of_installed(
     session: &SessionInner,
     language: &str,
-) -> Result<(BTreeMap<String, ModMetadata>, Vec<ModLoadError>), CoreError> {
+) -> Result<InstalledSources, CoreError> {
     let dir = session.storage().mods_source_dir();
     let entries = match session.deps().files.list_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if e.is_not_found() => return Ok((BTreeMap::new(), Vec::new())),
+        Err(e) if e.is_not_found() => return Ok(InstalledSources::default()),
         Err(e) => return Err(file_err(e)),
     };
 
-    let mut mods = BTreeMap::new();
-    let mut load_errors = Vec::new();
+    let mut sources = InstalledSources::default();
     for entry in entries {
         let Some(mod_id) = entry
             .is_file
@@ -931,27 +946,31 @@ fn get_metadata_of_installed(
             continue;
         };
         match read_mod_metadata(session, mod_id, language) {
-            Ok(metadata) => {
-                mods.insert(mod_id.to_owned(), metadata);
+            Ok((metadata, revision)) => {
+                sources.metadata.insert(mod_id.to_owned(), metadata);
+                if let Some(revision) = revision {
+                    sources.revisions.insert(mod_id.to_owned(), revision);
+                }
             }
-            Err(error) => load_errors.push(ModLoadError {
+            Err(error) => sources.load_errors.push(ModLoadError {
                 mod_id: mod_id.to_owned(),
                 error,
             }),
         }
     }
-    Ok((mods, load_errors))
+    Ok(sources)
 }
 
-/// One installed mod's source metadata, or the bare cause of the read, decode,
-/// or parse failure that stood in the way - the string the listing carries as
-/// that mod's `loadError`, and the reason a single-mod read has no metadata to
+/// One installed mod's source metadata, with the revision hash of the source
+/// for an external mod, or the bare cause of the read, decode, or parse
+/// failure that stood in the way - the string the listing carries as that
+/// mod's `loadError`, and the reason a single-mod read has no metadata to
 /// report.
 fn read_mod_metadata(
     session: &SessionInner,
     mod_id: &str,
     language: &str,
-) -> Result<ModMetadata, String> {
+) -> Result<(ModMetadata, Option<String>), String> {
     let path = session.storage().mod_source_file(mod_id);
     let bytes = session
         .deps()
@@ -959,14 +978,18 @@ fn read_mod_metadata(
         .read(&path)
         .map_err(|e| e.message().to_owned())?;
     let source = decode_mod_source(bytes).ok_or_else(|| NOT_UTF8.to_owned())?;
-    extract_metadata(&source, language)
+    let metadata = extract_metadata(&source, language)
         .map(metadata_to_protocol)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let revision = ModId::str_is_external(mod_id).then(|| revision_sha256(&source));
+    Ok((metadata, revision))
 }
 
 /// One mod's listing entry: what it is and how it is configured, decorated with
-/// the two things only the user profile knows - the cached repository version
-/// and the rating.
+/// the two things only the user profile knows - the cached offer and the
+/// rating. The offer of an external mod is its cached `externalOffer`, read
+/// against `source_sha256`, the installed revision, and it never has a
+/// `latestVersion`.
 ///
 /// Built here for both readers, whether the entry came from the listing (which
 /// calls this per mod) or from `getInstalledModDetails` (which calls it once),
@@ -979,20 +1002,28 @@ fn installed_mod_entry(
     mod_id: &str,
     metadata: Option<ModMetadata>,
     config: Option<ModConfig>,
+    source_sha256: Option<String>,
     check_for_updates: bool,
 ) -> InstalledModListEntry {
+    let external = ModId::str_is_external(mod_id);
     InstalledModListEntry {
         metadata,
         config,
         // An empty cached version names nothing, so it is dropped where the
         // version is read rather than ruled out inside the update rule.
-        latest_version: check_for_updates
+        latest_version: (check_for_updates && !external)
             .then(|| profile.mod_latest_version(mod_id))
             .flatten()
             .filter(|latest| !latest.is_empty())
             .map(str::to_owned),
         // A rating is stored only when nonzero, so an absent one IS zero.
         user_rating: profile.mod_rating(mod_id).unwrap_or(0),
+        source_sha256: source_sha256.filter(|_| external),
+        // An offer that does not decode is no offer.
+        external_offer: (check_for_updates && external)
+            .then(|| profile.mod_external_offer(mod_id))
+            .flatten()
+            .and_then(|offer| serde_json::from_value(offer.clone()).ok()),
     }
 }
 
@@ -1014,13 +1045,16 @@ pub fn get_installed_mod_details(
 ) -> Result<Value, CoreError> {
     let params: GetInstalledModDetailsParams = decode_params("getInstalledModDetails", params)?;
     check_storage_id("getInstalledModDetails", "modId", &params.mod_id)?;
-    let metadata = read_mod_metadata(session, &params.mod_id, &params.language).ok();
+    let (metadata, revision) = read_mod_metadata(session, &params.mod_id, &params.language)
+        .ok()
+        .unzip();
     let config = read_mod_config(session, &params.mod_id)?;
     let entry = installed_mod_entry(
         &read_profile(session)?,
         &params.mod_id,
         metadata,
         config,
+        revision.flatten(),
         params.check_for_updates,
     );
     to_value_result("getInstalledModDetails", &entry)
@@ -1059,7 +1093,11 @@ pub(crate) fn list_installed(
     session: &SessionInner,
     params: &ListInstalledModsParams,
 ) -> Result<ListInstalledModsResult, CoreError> {
-    let (metadata, load_errors) = get_metadata_of_installed(session, &params.language)?;
+    let InstalledSources {
+        metadata,
+        revisions,
+        load_errors,
+    } = get_metadata_of_installed(session, &params.language)?;
     let config = get_config_of_installed(session)?;
 
     // The union of source-derived and config-derived mod ids.
@@ -1110,6 +1148,7 @@ pub(crate) fn list_installed(
                         id,
                         metadata.get(id).cloned(),
                         config.get(id).cloned(),
+                        revisions.get(id).cloned(),
                         params.check_for_updates,
                     ),
                 );
@@ -1221,26 +1260,49 @@ pub fn remove_mod(session: &SessionInner, params: Value) -> Result<Value, CoreEr
 }
 
 /// Delete a mod's config (the TS `modConfig.deleteMod` -> `deleteConfig`): the
-/// config tree and the writable tree. Registry mode removes the two subkey
-/// trees; portable mode deletes the two INI files (the section-removing
-/// `remove_tree` would leave an empty file, but the TS unlinks the whole file).
+/// config tree and the writable tree.
 fn delete_mod_config(session: &SessionInner, mod_id: &str) -> Result<(), CoreError> {
+    delete_mod_config_tree(session, mod_id)?;
+    delete_mod_writable(session, mod_id)
+}
+
+/// Delete a mod's config tree, with its settings and user configurations: the
+/// subkey tree in registry mode, the whole INI file in portable mode (the
+/// section-removing `remove_tree` would leave an empty file, but the TS unlinks
+/// the whole file). An absent tree is a no-op.
+pub(crate) fn delete_mod_config_tree(
+    session: &SessionInner,
+    mod_id: &str,
+) -> Result<(), CoreError> {
     let storage = session.storage();
-    let files = session.deps().files.clone();
     if storage.portable() {
-        delete_file_if_present(files.as_ref(), &storage.mod_config_ini_path(mod_id))?;
-        delete_file_if_present(files.as_ref(), &storage.mod_writable_ini_path(mod_id))?;
+        delete_file_if_present(
+            session.deps().files.as_ref(),
+            &storage.mod_config_ini_path(mod_id),
+        )
     } else {
         storage
             .backend()
             .remove_tree(&storage.mod_config_tree(mod_id))
-            .wire()?;
+            .wire()
+    }
+}
+
+/// Delete a mod's writable tree: the subkey tree in registry mode, the whole INI
+/// file in portable mode. An absent tree is a no-op.
+pub(crate) fn delete_mod_writable(session: &SessionInner, mod_id: &str) -> Result<(), CoreError> {
+    let storage = session.storage();
+    if storage.portable() {
+        delete_file_if_present(
+            session.deps().files.as_ref(),
+            &storage.mod_writable_ini_path(mod_id),
+        )
+    } else {
         storage
             .backend()
             .remove_tree(&storage.mod_writable_tree(mod_id))
-            .wire()?;
+            .wire()
     }
-    Ok(())
 }
 
 /// Delete a mod's source file, tolerating its absence (the TS `deleteSource`

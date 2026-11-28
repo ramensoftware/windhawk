@@ -47,6 +47,16 @@ pub struct InstalledModListEntry {
     /// `string | null` the TS mirrors declare.
     pub latest_version: Option<String>,
     pub user_rating: i64,
+    /// An external mod's installed revision: the revision hash of its stored
+    /// source. `None`, and omitted, for every other id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
+    /// The offer the last catalog sync cached for an external mod, which takes
+    /// the place `latest_version` has for a catalog mod: an external mod never
+    /// has a `latest_version`. `None`, and omitted, for every other id, so
+    /// their entries serialize as they did before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_offer: Option<ExternalOffer>,
 }
 
 impl InstalledModListEntry {
@@ -63,7 +73,11 @@ impl InstalledModListEntry {
 
     /// Whether an update is being offered: `latest_version` names a version
     /// other than the installed one, and the stored `updatesDisabledForVersion`
-    /// does not suppress that version.
+    /// does not suppress that version. For an external mod, the offer is
+    /// `external_offer` instead: a `catalog` one, whose version the suppression
+    /// is read against, or a `revision` one whose hash is not the installed
+    /// `source_sha256`, which only `*` suppresses - two revisions can carry one
+    /// version label, so a pin on it would refuse every revision that does.
     ///
     /// A method rather than a field, because an answer held beside the terms it
     /// was reached from goes stale the moment one of them moves - and they move
@@ -83,21 +97,60 @@ impl InstalledModListEntry {
     /// installed version reads as the empty string, which differs from every
     /// version the repository names.
     pub fn is_update_available(&self) -> bool {
-        let Some(latest) = self.latest_version.as_deref() else {
-            return false;
+        // The version a pin can name the offer by, or `None` for a revision.
+        let pinnable = match &self.external_offer {
+            Some(ExternalOffer::Revision { sha256, .. }) => {
+                if self.source_sha256.as_ref() == Some(sha256) {
+                    return false;
+                }
+                None
+            }
+            Some(ExternalOffer::Catalog { version }) => Some(version.as_str()),
+            None => {
+                let Some(latest) = self.latest_version.as_deref() else {
+                    return false;
+                };
+                let installed = self
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.version.as_deref())
+                    .unwrap_or_default();
+                if latest == installed {
+                    return false;
+                }
+                Some(latest)
+            }
         };
-        let installed = self
-            .metadata
-            .as_ref()
-            .and_then(|m| m.version.as_deref())
-            .unwrap_or_default();
         self.is_installed()
-            && latest != installed
-            && !self
-                .config
-                .as_ref()
-                .is_some_and(|c| c.suppresses_update_offer(latest))
+            && !self.config.as_ref().is_some_and(|c| match pinnable {
+                Some(version) => c.suppresses_update_offer(version),
+                None => c.suppresses_every_offer(),
+            })
     }
+}
+
+/// What the catalog sync offers an installed external mod, cached on its
+/// profile entry as `externalOffer`. Both offers are by the author of the
+/// installed source, and neither is of anything the catalog flags.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ExternalOffer {
+    /// Another revision of the same submission, which an update installs in
+    /// place.
+    Revision {
+        /// The revision's `metadata.version`, for display: two revisions can
+        /// carry the same one.
+        version: String,
+        /// Its revision hash, which is what tells it from the installed one.
+        sha256: String,
+    },
+    /// The regular catalog's mod of the same id, whose entry overrides the
+    /// submission's. An update installs the catalog mod in the submission's
+    /// place, keeping its configuration and settings.
+    Catalog {
+        /// The catalog entry's `metadata.version`.
+        version: String,
+    },
 }
 
 /// A per-mod source-parse failure, rendered as `String(error)` (i.e.
@@ -183,11 +236,43 @@ pub struct ProfileWatchInfo {
 /// The minimal slice of the catalog the profile sync reads (the TS
 /// `CatalogForProfileSync`); unknown catalog fields are tolerated.
 #[derive(Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct CatalogForProfileSync {
     #[serde(default)]
     pub app: CatalogAppForSync,
     #[serde(default)]
     pub mods: BTreeMap<String, CatalogModForSync>,
+    /// What `fetchCatalog` says of the external catalog it merged in, kept
+    /// raw: absent when it fetched none.
+    #[serde(default)]
+    pub external_catalog: Value,
+}
+
+impl CatalogForProfileSync {
+    /// Whether the external catalog was fetched and merged in, so that an
+    /// external mod's missing entry means the catalog does not list it.
+    pub fn external_catalog_loaded(&self) -> bool {
+        self.external_catalog.get("loaded") == Some(&Value::Bool(true))
+    }
+
+    /// The external entries the regular catalog overrides, by bare id, as
+    /// `externalCatalog.overridden` keeps them. An entry that is not an object
+    /// is left out.
+    pub fn overridden_external(&self) -> BTreeMap<String, CatalogModForSync> {
+        let Some(overridden) = self
+            .external_catalog
+            .get("overridden")
+            .and_then(Value::as_object)
+        else {
+            return BTreeMap::new();
+        };
+        overridden
+            .iter()
+            .filter_map(|(id, entry)| {
+                Some((id.clone(), CatalogModForSync::deserialize(entry).ok()?))
+            })
+            .collect()
+    }
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -199,27 +284,51 @@ pub struct CatalogAppForSync {
     pub version_bleeding_edge: Option<String>,
     #[serde(default)]
     pub version_pre_release: Option<String>,
+    /// The regular catalog's flag, kept raw: anything but `true` is unset.
+    #[serde(default)]
+    pub external_mods_unavailable: Value,
+}
+
+impl CatalogAppForSync {
+    /// Whether the regular catalog makes the external-mods option unavailable.
+    pub fn external_mods_unavailable(&self) -> bool {
+        self.external_mods_unavailable == Value::Bool(true)
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct CatalogModForSync {
+    /// Kept raw like `details`: [`Self::version`] and [`Self::github`] read
+    /// only a string.
     #[serde(default)]
-    pub metadata: CatalogModMetadataForSync,
+    pub metadata: Value,
     /// Kept raw so a malformed `details.nuked` costs its own mod alone rather
     /// than the whole catalog's decode ([`NukeFlag::of`]).
     #[serde(default)]
     pub details: Value,
-}
-
-#[derive(Deserialize, Debug, Clone, Default)]
-pub struct CatalogModMetadataForSync {
+    /// An external entry's `{ url, sha256 }`, kept raw like `details`.
     #[serde(default)]
-    pub version: Option<String>,
+    pub source: Value,
 }
 
 impl CatalogModForSync {
     pub fn nuke_flag(&self, version: Option<&str>) -> NukeFlag {
         NukeFlag::of(&self.details, version)
+    }
+
+    /// An external entry's `source.sha256`, when it is a string.
+    pub fn source_sha256(&self) -> Option<&str> {
+        self.source.get("sha256")?.as_str()
+    }
+
+    /// The `metadata.version`, when it is a string.
+    pub fn version(&self) -> Option<&str> {
+        self.metadata.get("version")?.as_str()
+    }
+
+    /// The `metadata.github` author, when it is a string.
+    pub fn github(&self) -> Option<&str> {
+        self.metadata.get("github")?.as_str()
     }
 }
 
@@ -328,6 +437,8 @@ mod tests {
             config: None,
             latest_version: None,
             user_rating: 0,
+            source_sha256: None,
+            external_offer: None,
         }
     }
 
@@ -454,6 +565,144 @@ mod tests {
         assert!(reinstated.is_update_available());
     }
 
+    const INSTALLED_SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const OFFERED_SHA: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn external_entry(offer: Option<ExternalOffer>, stored: &str) -> InstalledModListEntry {
+        InstalledModListEntry {
+            metadata: Some(ModMetadata {
+                id: Some("m".to_owned()),
+                version: Some("1.0".to_owned()),
+                ..Default::default()
+            }),
+            config: config_with_suppression(stored),
+            source_sha256: Some(INSTALLED_SHA.to_owned()),
+            external_offer: offer,
+            ..bare_entry()
+        }
+    }
+
+    #[test]
+    fn an_external_entry_serializes_its_two_fields_and_the_offer_by_kind() {
+        let entry = external_entry(
+            Some(ExternalOffer::Revision {
+                version: "1.1".to_owned(),
+                sha256: OFFERED_SHA.to_owned(),
+            }),
+            "",
+        );
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["sourceSha256"], json!(INSTALLED_SHA));
+        assert_eq!(
+            value["externalOffer"],
+            json!({ "kind": "revision", "version": "1.1", "sha256": OFFERED_SHA })
+        );
+        let back: InstalledModListEntry = serde_json::from_value(value).unwrap();
+        assert_eq!(back, entry);
+
+        assert_eq!(
+            serde_json::to_value(ExternalOffer::Catalog {
+                version: "2.0".to_owned()
+            })
+            .unwrap(),
+            json!({ "kind": "catalog", "version": "2.0" })
+        );
+    }
+
+    /// The external branch of the update rule over an installed mod at revision
+    /// `INSTALLED_SHA`. The TypeScript twin asserts the same rows.
+    #[test]
+    fn is_update_available_reads_an_external_offer() {
+        let revision = |sha256: &str| ExternalOffer::Revision {
+            version: "1.1".to_owned(),
+            sha256: sha256.to_owned(),
+        };
+        let catalog = ExternalOffer::Catalog {
+            version: "1.1".to_owned(),
+        };
+        for (offer, stored, expected) in [
+            (None, "", false),
+            (Some(revision(OFFERED_SHA)), "", true),
+            // The installed revision is not an update, whatever its version.
+            (Some(revision(INSTALLED_SHA)), "", false),
+            (Some(catalog.clone()), "", true),
+            (Some(revision(OFFERED_SHA)), "*", false),
+            (Some(catalog.clone()), "*", false),
+            // A pin on the label of the revision offered refuses nothing.
+            (Some(revision(OFFERED_SHA)), "=1.1", true),
+            (Some(catalog.clone()), "=1.1", false),
+            (Some(catalog.clone()), "=1.0", true),
+        ] {
+            let entry = external_entry(offer.clone(), stored);
+            assert_eq!(
+                entry.is_update_available(),
+                expected,
+                "offer {offer:?}, stored {stored:?}"
+            );
+        }
+
+        // Nothing is offered on a mod that is not there.
+        let ghost = InstalledModListEntry {
+            external_offer: Some(catalog),
+            ..bare_entry()
+        };
+        assert!(!ghost.is_update_available());
+    }
+
+    #[test]
+    fn the_sync_reads_the_external_fields_leniently() {
+        let p: SyncCatalogToProfileParams = serde_json::from_value(json!({
+            "catalog": {
+                "app": { "externalModsUnavailable": true },
+                "externalCatalog": { "loaded": true },
+                "mods": {
+                    "external@m": {
+                        "metadata": { "version": "1.0", "github": "https://github.com/a" },
+                        "source": { "url": "https://x/m.wh.cpp", "sha256": OFFERED_SHA }
+                    },
+                    "odd": { "metadata": { "github": 7 }, "source": "x" }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(p.catalog.app.external_mods_unavailable());
+        assert!(p.catalog.external_catalog_loaded());
+        let entry = &p.catalog.mods["external@m"];
+        assert_eq!(entry.source_sha256(), Some(OFFERED_SHA));
+        assert_eq!(entry.github(), Some("https://github.com/a"));
+        assert_eq!(p.catalog.mods["odd"].source_sha256(), None);
+        assert_eq!(p.catalog.mods["odd"].github(), None);
+        assert!(p.catalog.overridden_external().is_empty());
+
+        let p: SyncCatalogToProfileParams = serde_json::from_value(json!({
+            "catalog": { "externalCatalog": { "loaded": true, "overridden": {
+                "m": { "details": { "nuked": "x" }, "source": { "sha256": OFFERED_SHA } },
+                "odd": "x"
+            } } }
+        }))
+        .unwrap();
+        let overridden = p.catalog.overridden_external();
+        assert_eq!(overridden.keys().collect::<Vec<_>>(), ["m"]);
+        assert_eq!(overridden["m"].source_sha256(), Some(OFFERED_SHA));
+        assert_eq!(
+            overridden["m"].nuke_flag(None),
+            NukeFlag::Flagged("x".to_owned())
+        );
+
+        for catalog in [
+            json!({ "mods": {} }),
+            json!({ "app": { "externalModsUnavailable": "true" }, "externalCatalog": { "loaded": false, "error": "x" } }),
+            json!({ "app": { "externalModsUnavailable": 1 }, "externalCatalog": true }),
+            // The flag is read under `app` only.
+            json!({ "externalModsUnavailable": true }),
+        ] {
+            let p: SyncCatalogToProfileParams =
+                serde_json::from_value(json!({ "catalog": catalog })).unwrap();
+            assert!(!p.catalog.app.external_mods_unavailable(), "{catalog}");
+            assert!(!p.catalog.external_catalog_loaded(), "{catalog}");
+        }
+    }
+
     #[test]
     fn profile_watch_info_round_trips_integer_mtime() {
         let v = json!({"filePath": "C:\\x\\userprofile.json", "lastModifiedByUserMtimeMs": 12345});
@@ -479,7 +728,7 @@ mod tests {
             p.catalog.app.version_pre_release.as_deref(),
             Some("2.0.0-alpha.2")
         );
-        assert_eq!(p.catalog.mods["m"].metadata.version.as_deref(), Some("2.0"));
+        assert_eq!(p.catalog.mods["m"].version(), Some("2.0"));
     }
 
     fn flag_of(details: Value) -> NukeFlag {
@@ -594,7 +843,29 @@ mod tests {
             ("flagged", "3.0"),
             ("plain", "4.0"),
         ] {
-            assert_eq!(mods[id].metadata.version.as_deref(), Some(version), "{id}");
+            assert_eq!(mods[id].version(), Some(version), "{id}");
         }
+    }
+
+    #[test]
+    fn a_malformed_metadata_does_not_fail_the_catalog() {
+        let p: SyncCatalogToProfileParams = serde_json::from_value(json!({
+            "catalog": {
+                "mods": {
+                    "null": {"metadata": null},
+                    "string": {"metadata": "x"},
+                    "numbers": {"metadata": {"version": 2, "github": 3}},
+                    "plain": {"metadata": {"version": "4.0", "github": "https://github.com/a"}}
+                }
+            }
+        }))
+        .unwrap();
+        let mods = &p.catalog.mods;
+        for id in ["null", "string", "numbers"] {
+            assert_eq!(mods[id].version(), None, "{id}");
+            assert_eq!(mods[id].github(), None, "{id}");
+        }
+        assert_eq!(mods["plain"].version(), Some("4.0"));
+        assert_eq!(mods["plain"].github(), Some("https://github.com/a"));
     }
 }

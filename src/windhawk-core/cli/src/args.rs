@@ -303,7 +303,7 @@ pub enum ModCommand {
 #[derive(Args, Debug)]
 pub struct ModInstallArgs {
     /// Mod ID. Required unless --file is used; with --file, an optional
-    /// sanity-check against the source's @id.
+    /// sanity-check against the source's @id, bare or as local@<id>.
     #[arg(value_name = "id")]
     pub id: Option<String>,
     /// Mod version. Default is latest. Not valid with --file.
@@ -328,6 +328,11 @@ pub struct ModInstallArgs {
     /// --strict`. Requires --file.
     #[arg(long)]
     pub strict: bool,
+    /// Install in place of the other installed member of the mod's family -
+    /// `<id>` for `external@<id>`, and the reverse - keeping its configuration,
+    /// settings and stored files. Repository installs only.
+    #[arg(long)]
+    pub replace: bool,
 }
 
 #[derive(Args, Debug)]
@@ -550,6 +555,15 @@ pub struct RepoListArgs {
     /// Also include installed-state data per mod.
     #[arg(long = "with-installed")]
     pub with_installed: bool,
+    /// Also list the external catalog's mods - submissions waiting for review,
+    /// which nobody has reviewed - whatever the showExternalMods setting says.
+    /// Without this or --no-external, they are listed while the setting is on
+    /// or an external mod is installed.
+    #[arg(long, conflicts_with = "no_external")]
+    pub external: bool,
+    /// Never list the external catalog's mods.
+    #[arg(long = "no-external")]
+    pub no_external: bool,
 }
 
 #[derive(Subcommand, Debug)]

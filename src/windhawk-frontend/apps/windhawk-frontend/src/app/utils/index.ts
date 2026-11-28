@@ -3,7 +3,13 @@ export { formatCompactCount } from './formatCompactCount';
 export { formatShortDate } from './formatShortDate';
 export { isMobile } from './isMobile';
 export { isWindowsPlatform } from './isWindowsPlatform';
-export { getDisplayModId, isLocalModId } from './localModId';
+export {
+  familyMemberOf,
+  getDisplayModId,
+  isCatalogModId,
+  isExternalModId,
+  isLocalModId,
+} from './modId';
 export { sanitizeUrl } from './sanitizeUrl';
 export { shuffleArray } from './shuffleArray';
 export { replaceEqualDeep } from './replaceEqualDeep';

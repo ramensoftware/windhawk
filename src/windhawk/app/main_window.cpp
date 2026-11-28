@@ -295,6 +295,10 @@ int CMainWindow::OnCreate(LPCREATESTRUCT lpCreateStruct) {
         return -1;
     }
 
+    // Explorer isn't elevated, so UIPI would block its broadcast otherwise.
+    ::ChangeWindowMessageFilterEx(m_hWnd, m_taskbarCreatedMsg, MSGFLT_ALLOW,
+                                  nullptr);
+
     m_trayIcon.emplace(m_hWnd, UWM_TRAYICON, /*hidden=*/true);
     m_trayIcon->Create();
 

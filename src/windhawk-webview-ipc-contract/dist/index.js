@@ -9,18 +9,20 @@
 // The webview is the superset consumer (it sees every host), so this file models
 // the union of all hosts' messages; a given host implements the subset it needs.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.ALL_VERSIONS = exports.WEBVIEW_IPC_CONTRACT_VERSION = void 0;
+exports.EXTERNAL_MOD_PREFIX = exports.ALL_VERSIONS = exports.WEBVIEW_IPC_CONTRACT_VERSION = void 0;
 exports.parseSuppression = parseSuppression;
 exports.formatSuppression = formatSuppression;
 exports.suppressesUpdateOffer = suppressesUpdateOffer;
 exports.isValidSuppression = isValidSuppression;
+exports.isExternalModId = isExternalModId;
+exports.externalUpdateOffer = externalUpdateOffer;
 /**
  * The contract version, asserted on the getInitialAppSettings handshake so a host
  * shipped against a different contract fails loudly instead of mis-handling a
  * message. Kept in lockstep with contract-version.json, which the Rust host reads
  * to check its own constant.
  */
-exports.WEBVIEW_IPC_CONTRACT_VERSION = '1.26.0';
+exports.WEBVIEW_IPC_CONTRACT_VERSION = '1.31.0';
 /**
  * The 'suppress every offer' value of updatesDisabledForVersion, named so a
  * consumer building one does not spell the sentinel itself.
@@ -85,4 +87,36 @@ function suppressesUpdateOffer(stored, latest) {
  */
 function isValidSuppression(value) {
     return value === '' || parseSuppression(value) !== null;
+}
+/**
+ * The storage-id prefix of an external mod: a submission waiting for review,
+ * which nobody has reviewed, listed by the external catalog and installed as
+ * `external@<id>`. `<id>` and `external@<id>` are one family, of which one member
+ * is installed at a time.
+ */
+exports.EXTERNAL_MOD_PREFIX = 'external@';
+function isExternalModId(modId) {
+    return modId.startsWith(exports.EXTERNAL_MOD_PREFIX);
+}
+/**
+ * The offer an external mod is being made, or null: a 'catalog' offer that
+ * `updatesDisabledForVersion` does not suppress, or a 'revision' offer of a
+ * revision other than the installed `sourceSha256`, which only ALL_VERSIONS
+ * suppresses - two revisions can carry one version label, so a pin on it would
+ * refuse every revision that does. The external branch of the update rule,
+ * applied over an installed mod; the host's Rust twin is checked against the
+ * same truth table.
+ */
+function externalUpdateOffer(offer, sourceSha256, updatesDisabledForVersion) {
+    var _a;
+    if (offer === undefined) {
+        return null;
+    }
+    if (offer.kind === 'revision') {
+        if (offer.sha256 === sourceSha256) {
+            return null;
+        }
+        return ((_a = parseSuppression(updatesDisabledForVersion)) === null || _a === void 0 ? void 0 : _a.kind) === 'all' ? null : offer;
+    }
+    return suppressesUpdateOffer(updatesDisabledForVersion, offer.version) ? null : offer;
 }

@@ -1,3 +1,4 @@
+import { isCatalogModId } from '@app/utils';
 import { Button, Checkbox, Spin, Tag } from 'antd';
 import { useTranslation } from 'react-i18next';
 import styled from 'styled-components';
@@ -9,6 +10,9 @@ export type UpdatableMod = {
   modId: string;
   name: string;
   installedVersion?: string;
+  // For an external mod offered another revision, that revision: the update
+  // installs it or nothing.
+  revision?: string;
 };
 
 // Every cell of the list is a child of this one grid - the rows are
@@ -117,8 +121,8 @@ interface Props {
  * would move to, and the way to read up on the difference first.
  *
  * A mod whose source could not be fetched cannot be updated - there is nothing to
- * install - so its row is unselectable and offers a retry instead, rather than
- * dropping out of a list the user is counting. A mod already updated keeps its
+ * install - so its row is unselectable and offers a retry where one can help,
+ * rather than dropping out of a list the user is counting. A mod already updated keeps its
  * row for the same reason, saying so where the retry or the changelog would be.
  */
 export function ModUpdateList({
@@ -167,6 +171,10 @@ export function ModUpdateList({
         const source = sources[mod.modId];
         const updated = updatedModIds.has(mod.modId);
         const failed = source?.status === 'failed';
+        // A source served unlike the revision its catalog lists is served the
+        // same way to a retry, so its row leads to the details, which say so.
+        const retryable =
+          failed && source?.error?.code !== 'SOURCE_HASH_MISMATCH';
         const ready = source?.status === 'ready';
         const loading = !failed && !ready;
         return (
@@ -219,7 +227,7 @@ export function ModUpdateList({
                   <Tag color="success" data-testid="mod-update-done">
                     {t('modUpdates.modStatus.updated')}
                   </Tag>
-                ) : failed ? (
+                ) : retryable ? (
                   <Button
                     size="small"
                     data-testid="mod-update-retry"
@@ -228,12 +236,16 @@ export function ModUpdateList({
                     {t('general.status.tryAgain')}
                   </Button>
                 ) : (
+                  // Named for the tab the details open on: a changelog is
+                  // published for a catalog mod alone.
                   <Button
                     size="small"
                     data-testid="mod-update-changelog"
                     onClick={() => onOpenDetails(mod.modId)}
                   >
-                    {t('modDetails.changelog.title')}
+                    {isCatalogModId(mod.modId)
+                      ? t('modDetails.changelog.title')
+                      : t('modDetails.changes.title')}
                   </Button>
                 )}
               </Actions>

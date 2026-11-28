@@ -593,8 +593,8 @@ export function createDllBackend(options: DllBackendOptions, bridgeOverride?: Br
 			// --- Repository (network, async) ---
 			fetchCatalog: (language: string) =>
 				invokeAsyncToPromise<Catalog>('fetchCatalog', { language }),
-			fetchRepoModSource: (modId: string, version?: string) =>
-				invokeAsyncToPromise<string>('fetchRepoModSource', { modId, version }),
+			fetchRepoModSource: (modId: string, version?: string, revision?: string) =>
+				invokeAsyncToPromise<string>('fetchRepoModSource', { modId, version, revision }),
 			fetchModVersions: (modId: string) =>
 				invokeAsyncToPromise<ModVersionInfo[]>('fetchModVersions', { modId }),
 

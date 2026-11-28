@@ -13,7 +13,7 @@
  * and testable.
  */
 
-import { type ModSettings } from './yamlConverter';
+import { isKeyUnder, type ModSettings } from './yamlConverter';
 
 // ============================================================================
 // State and actions
@@ -190,20 +190,6 @@ export function rewriteKeyAfterMove(
     }
   }
   return key;
-}
-
-/**
- * Whether `key` names a setting inside the subtree at `keyPrefix` - the setting
- * itself, a member of the group it opens, or an element of the array it names.
- * The empty prefix is the whole tree.
- */
-export function isKeyUnder(key: string, keyPrefix: string): boolean {
-  return (
-    keyPrefix === '' ||
-    key === keyPrefix ||
-    key.startsWith(keyPrefix + '.') ||
-    key.startsWith(keyPrefix + '[')
-  );
 }
 
 function applyRemoveArrayItem(working: UiWorking, prefix: string, index: number): UiWorking {
@@ -492,14 +478,22 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       }
       return { ...state, working: applyRemoveAllArrayItems(working, action.prefix) };
 
-    case 'moveArrayItem':
+    case 'moveArrayItem': {
       if (working.mode !== 'ui' || action.from === action.to) {
+        return state;
+      }
+      // A row past the last one the draft holds a key under was added but not
+      // filled in. Moving it, or a row onto its place, leaves a hole that reads
+      // back as the type's unset value, which a `$min` or a format can refuse.
+      const materializedMax = materializedMaxIndices(working.draft).get(action.prefix) ?? -1;
+      if (action.from > materializedMax || action.to > materializedMax) {
         return state;
       }
       return {
         ...state,
         working: applyMoveArrayItem(working, action.prefix, action.from, action.to),
       };
+    }
 
     case 'resetSetting':
       if (working.mode !== 'ui') {
@@ -600,7 +594,8 @@ export type ResolveInitialYamlDeps = {
   settingsToYaml: (settings: ModSettings) => string | null;
   yamlToSettings: (
     yamlString: string,
-    sourceSettings: ModSettings
+    sourceSettings: ModSettings,
+    baseline: ModSettings
   ) => { settings: ModSettings | null; error: string | null };
 };
 
@@ -629,7 +624,7 @@ export function resolveInitialYaml(
   // restoring, and reusing it would show a blank editor in place of freshly
   // generated YAML.
   if (saved !== null && saved.trim() !== '') {
-    const { settings: parsed, error } = deps.yamlToSettings(saved, settings);
+    const { settings: parsed, error } = deps.yamlToSettings(saved, settings, settings);
     if (!error && parsed && deps.settingsToYaml(parsed) === generated) {
       return saved;
     }
@@ -643,5 +638,4 @@ export const exportedForTesting = {
   indexAtPrefix,
   rewriteKeyAfterRemove,
   rewriteKeyAfterMove,
-  isKeyUnder,
 };

@@ -1,7 +1,10 @@
 //! Removal of a mod's files: the old-version DLL sweep (`delete_old_mod_files`,
 //! per the installed mod's architectures), the full DLL sweep
 //! (`delete_mod_files`, over the supported-target subfolders), and the mod's
-//! storage folder (`delete_mod_storage`). Both sweeps delegate to
+//! storage folder (`delete_mod_storage`). Also the mod's runtime data - its
+//! writable tree and storage folder - removed in one attempt
+//! (`delete_mod_data`) or moved to a new id (`move_mod_data`). Both sweeps
+//! delegate to
 //! `delete_mod_dlls`, which recognizes the random-suffix DLL names via
 //! `domain::ends_with_random_suffix`; the subfolder sets come from
 //! `domain::subfolders_for_arch` / `CompilationTarget::all`. What a process
@@ -14,7 +17,8 @@ use std::time::Instant;
 use windhawk_core_domain::{CompilationTarget, ends_with_random_suffix, subfolders_for_arch};
 use windhawk_core_ports::FileError;
 
-use crate::services::mods::{configured_dll_name, does_config_exist};
+use crate::callbacks::LogLevel;
+use crate::services::mods::{configured_dll_name, delete_mod_writable, does_config_exist};
 use crate::session::SessionInner;
 
 /// Whether a removal failed only because a process holds what it removes, so
@@ -129,6 +133,60 @@ pub(crate) fn delete_mod_storage(session: &SessionInner, mod_id: &str, config_ch
             Err(_) => false,
         }
     });
+}
+
+/// Remove a mod's writable tree and storage folder. Best effort, in one
+/// attempt: what a process still holds stays.
+pub(super) fn delete_mod_data(session: &SessionInner, mod_id: &str) {
+    if let Err(e) = delete_mod_writable(session, mod_id) {
+        session.log(
+            LogLevel::Warn,
+            format!("failed to remove the writable tree of mod '{mod_id}': {e}"),
+        );
+    }
+    let dir = session.storage().mod_storage_dir(mod_id);
+    match session.deps().files.remove_dir_all(&dir) {
+        Err(e) if !e.is_not_found() => session.log(
+            LogLevel::Warn,
+            format!("failed to remove the storage folder of mod '{mod_id}': {e}"),
+        ),
+        _ => {}
+    }
+}
+
+/// Move a mod's writable tree and storage folder from the id it moved away
+/// from onto the one it moved to, best effort. Each moves in one rename that
+/// refuses an existing destination, so the mod never runs on a mix of two ids'
+/// data. One that does not move, as when a process still holds a file in it,
+/// stays under `from`, where a fresh install of `from` discards it.
+pub(super) fn move_mod_data(session: &SessionInner, from: &str, to: &str) {
+    let storage = session.storage();
+    if let Err(e) = storage.backend().rename_tree(
+        &storage.mod_writable_tree(from),
+        &storage.mod_writable_tree(to),
+    ) {
+        session.log(
+            LogLevel::Warn,
+            format!(
+                "failed to move the writable tree of mod '{from}' to mod '{to}', so it stays \
+                 under mod '{from}': {e}"
+            ),
+        );
+    }
+    match session
+        .deps()
+        .files
+        .rename_dir(&storage.mod_storage_dir(from), &storage.mod_storage_dir(to))
+    {
+        Err(e) if !e.is_not_found() => session.log(
+            LogLevel::Warn,
+            format!(
+                "failed to move the storage folder of mod '{from}' to mod '{to}', so it stays \
+                 under mod '{from}': {e}"
+            ),
+        ),
+        _ => {}
+    }
 }
 
 /// Remove all of a mod's compiled DLLs (the TS `modFiles.deleteModFiles`): the

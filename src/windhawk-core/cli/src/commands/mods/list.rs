@@ -1,15 +1,20 @@
 //! `mod list`: the installed-mods listing, with the enabled/disabled and
 //! update-available filters. A mod the mod catalog nuked does not run, so it
-//! lists as `nuked` with the reason, and as disabled to the filters.
+//! lists as `nuked` with the reason, and as disabled to the filters. An
+//! external mod is marked `[external]`, and its update names the offer.
 
 use std::io::{self, Write};
 
 use serde_json::{Value, json};
-use windhawk_core_protocol::{ListInstalledModsParams, ListInstalledModsResult, ModConfig};
+use windhawk_core_protocol::{
+    ExternalOffer, ListInstalledModsParams, ListInstalledModsResult, ModConfig,
+};
 
 use crate::Environment;
 use crate::args::ModListArgs;
-use crate::commands::{app_settings, check_for_updates, language, warn_load_errors};
+use crate::commands::{
+    app_settings, check_for_updates, is_external_id, language, warn_load_errors,
+};
 use crate::error::CliError;
 use crate::output::CommandResult;
 
@@ -81,10 +86,23 @@ pub(super) fn list(
             update_available,
             user_rating: entry.user_rating,
             config: entry.config.clone(),
+            source_sha256: entry.source_sha256.clone(),
+            external_offer: entry.external_offer.clone(),
         });
     }
 
     Ok(Box::new(ModListResult { mods: rows }))
+}
+
+/// An external mod's offer as a person reads it: `1.1 (revision 9b2e41c7)`, a
+/// revision named by its hash's first eight digits, or `2.0 (catalog)`.
+pub(super) fn describe_external_offer(offer: &ExternalOffer) -> String {
+    match offer {
+        ExternalOffer::Revision { version, sha256 } => {
+            format!("{version} (revision {})", sha256.get(..8).unwrap_or(sha256))
+        }
+        ExternalOffer::Catalog { version } => format!("{version} (catalog)"),
+    }
 }
 
 struct ListRow {
@@ -100,11 +118,13 @@ struct ListRow {
     update_available: bool,
     user_rating: i64,
     config: Option<ModConfig>,
+    source_sha256: Option<String>,
+    external_offer: Option<ExternalOffer>,
 }
 
 impl ListRow {
     fn to_json(&self) -> Value {
-        json!({
+        let mut row = json!({
             "id": self.id,
             "version": self.version,
             "name": self.name,
@@ -114,7 +134,14 @@ impl ListRow {
             "updateAvailable": self.update_available,
             "userRating": self.user_rating,
             "config": self.config,
-        })
+        });
+        if let Some(sha256) = &self.source_sha256 {
+            row["sourceSha256"] = json!(sha256);
+        }
+        if let Some(offer) = &self.external_offer {
+            row["externalOffer"] = json!(offer);
+        }
+        row
     }
 }
 
@@ -136,11 +163,14 @@ impl CommandResult for ModListResult {
             } else {
                 "disabled"
             };
-            let mark = if row.update_available {
-                "\t[update]"
-            } else {
-                ""
+            let mut mark = match (&row.external_offer, row.update_available) {
+                (Some(offer), true) => format!("\t[update: {}]", describe_external_offer(offer)),
+                (None, true) => "\t[update]".to_owned(),
+                (_, false) => String::new(),
             };
+            if is_external_id(&row.id) {
+                mark.push_str("\t[external]");
+            }
             let name = row.name.as_deref().unwrap_or("");
             write!(
                 out,
@@ -184,6 +214,8 @@ mod render_tests {
                     update_available: false,
                     user_rating: 0,
                     config: Some(config(false)),
+                    source_sha256: None,
+                    external_offer: None,
                 },
                 ListRow {
                     id: "beta".to_owned(),
@@ -196,6 +228,8 @@ mod render_tests {
                     update_available: true,
                     user_rating: 3,
                     config: Some(config(true)),
+                    source_sha256: None,
+                    external_offer: None,
                 },
             ],
         };
@@ -227,6 +261,8 @@ mod render_tests {
                 update_available: true,
                 user_rating: 0,
                 config: Some(nuked_config("Malware found")),
+                source_sha256: None,
+                external_offer: None,
             }],
         };
         assert_eq!(
@@ -237,5 +273,54 @@ mod render_tests {
         assert_eq!(json["mods"][0]["enabled"], json!(false));
         assert_eq!(json["mods"][0]["config"]["disabled"], json!(false));
         assert_eq!(json["mods"][0]["config"]["nuked"], json!("Malware found"));
+    }
+
+    #[test]
+    fn mod_list_marks_an_external_mod_and_names_its_offer() {
+        let row = |id: &str, offer: Option<ExternalOffer>| ListRow {
+            id: id.to_owned(),
+            version: "1.0".to_owned(),
+            name: Some("Sub".to_owned()),
+            author: None,
+            description: None,
+            enabled: true,
+            nuked: String::new(),
+            update_available: offer.is_some(),
+            user_rating: 0,
+            config: Some(config(false)),
+            source_sha256: Some("1".repeat(64)),
+            external_offer: offer,
+        };
+        let result = ModListResult {
+            mods: vec![
+                row(
+                    "external@a",
+                    Some(ExternalOffer::Revision {
+                        version: "1.1".to_owned(),
+                        sha256: format!("9b2e41c7{}", "0".repeat(56)),
+                    }),
+                ),
+                row(
+                    "external@b",
+                    Some(ExternalOffer::Catalog {
+                        version: "2.0".to_owned(),
+                    }),
+                ),
+                row("external@c", None),
+            ],
+        };
+        assert_eq!(
+            render_text(&result),
+            "external@a\t1.0\tenabled\t[update: 1.1 (revision 9b2e41c7)]\t[external]\tSub\n\
+             external@b\t1.0\tenabled\t[update: 2.0 (catalog)]\t[external]\tSub\n\
+             external@c\t1.0\tenabled\t[external]\tSub\n"
+        );
+        let json = result.json_data();
+        assert_eq!(json["mods"][0]["sourceSha256"], json!("1".repeat(64)));
+        assert_eq!(
+            json["mods"][1]["externalOffer"],
+            json!({ "kind": "catalog", "version": "2.0" })
+        );
+        assert_eq!(json["mods"][2].get("externalOffer"), None);
     }
 }

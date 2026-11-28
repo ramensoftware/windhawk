@@ -97,9 +97,11 @@ impl FakeFiles {
 
     /// Make the next `attempts` removals of the file at `path` fail as Windows
     /// refuses them while a process uses it, with an `InUse` error:
-    /// `delete_file` with `ERROR_ACCESS_DENIED`, as for a loaded DLL, and
+    /// `delete_file` with `ERROR_ACCESS_DENIED`, as for a loaded DLL,
     /// `remove_dir_all` of a folder holding it with `ERROR_SHARING_VIOLATION`,
-    /// as for an open file, once the rest of the folder is removed.
+    /// as for an open file, once the rest of the folder is removed, and
+    /// `rename_dir` of a folder holding it with `ERROR_ACCESS_DENIED`, moving
+    /// nothing.
     pub fn set_in_use(&self, path: impl AsRef<Path>, attempts: u32) {
         self.in_use
             .lock()
@@ -277,16 +279,24 @@ impl Files for FakeFiles {
         if let Some(fault) = self.read_fault() {
             return Err(fault);
         }
+        // No directory modeling: the folders listed are those holding a stored
+        // file.
         let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
+        let mut out: Vec<DirEntry> = Vec::new();
         for file in store.keys() {
-            if file.parent() == Some(path)
-                && let Some(name) = file.file_name()
-            {
-                out.push(DirEntry {
-                    name: name.to_string_lossy().into_owned(),
-                    is_file: true,
-                });
+            let mut rest = match file.strip_prefix(path) {
+                Ok(rest) => rest.components(),
+                Err(_) => continue,
+            };
+            let Some(name) = rest.next() else {
+                continue;
+            };
+            let entry = DirEntry {
+                name: name.as_os_str().to_string_lossy().into_owned(),
+                is_file: rest.next().is_none(),
+            };
+            if !out.contains(&entry) {
+                out.push(entry);
             }
         }
         Ok(out)
@@ -380,6 +390,41 @@ impl Files for FakeFiles {
         } else {
             Err(not_found("remove_dir_all", path))
         }
+    }
+
+    fn rename_dir(&self, from: &Path, to: &Path) -> Result<(), FileError> {
+        // No directory modeling: a folder is the files stored under it, so a
+        // folder with none is missing, and the move rekeys them all or none.
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if store.keys().any(|file| file.starts_with(to)) {
+            return Err(FileError::new(
+                "rename_dir",
+                from.display().to_string(),
+                FileErrorKind::Other,
+                183, // ERROR_ALREADY_EXISTS
+                "Cannot create a file when that file already exists.",
+            ));
+        }
+        let moved: Vec<PathBuf> = store
+            .keys()
+            .filter(|file| file.starts_with(from))
+            .cloned()
+            .collect();
+        if moved.is_empty() {
+            return Err(not_found("rename_dir", from));
+        }
+        let held = moved
+            .iter()
+            .fold(false, |held, file| self.take_in_use(file) | held);
+        if held {
+            return Err(access_denied("rename_dir", from, FileErrorKind::InUse));
+        }
+        for file in moved {
+            if let (Some(stored), Ok(rest)) = (store.remove(&file), file.strip_prefix(from)) {
+                store.insert(to.join(rest), stored);
+            }
+        }
+        Ok(())
     }
 
     fn create_dirs(&self, _path: &Path) -> Result<(), FileError> {

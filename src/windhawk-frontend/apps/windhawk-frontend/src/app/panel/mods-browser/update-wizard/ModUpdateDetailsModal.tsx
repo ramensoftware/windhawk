@@ -5,6 +5,7 @@ import ModDetailsChangelog, {
 import ModDetailsSourceDiff from '@app/panel/mod-details/tabs/ModDetailsSourceDiff';
 import { sameLines } from '@app/panel/mod-details/tabs/sourceLines';
 import useModalClose from '@app/panel/shared/useModalClose';
+import { isCatalogModId } from '@app/utils';
 import { Button, Collapse, Modal, Result, Tabs } from 'antd';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -58,7 +59,8 @@ interface Props {
  *
  * Opens on the changelog, which is what a user weighing an update reads first; the
  * diff is the other tab. Wider than the wizard behind it, because that diff wants
- * the room the select list does not.
+ * the room the select list does not. Changelogs are published for catalog mods
+ * alone, so an external mod's opens on its diff.
  */
 export function ModUpdateDetailsModal({
   mod,
@@ -70,7 +72,10 @@ export function ModUpdateDetailsModal({
 }: Props) {
   const { t } = useTranslation();
   const { open, close, afterClose } = useModalClose(onClose);
-  const [activeTab, setActiveTab] = useState<ModUpdateDetailsTab>('changelog');
+  const hasChangelog = isCatalogModId(mod.modId);
+  const [activeTab, setActiveTab] = useState<ModUpdateDetailsTab>(
+    hasChangelog ? 'changelog' : 'changes'
+  );
 
   useEffect(() => {
     if (activeTab === 'changes') {
@@ -123,7 +128,7 @@ export function ModUpdateDetailsModal({
         activeKey={activeTab}
         onChange={(key) => setActiveTab(key as ModUpdateDetailsTab)}
         items={[
-          {
+          hasChangelog && {
             key: 'changelog',
             label: (
               <span data-testid="mod-update-tab-changelog">
@@ -163,7 +168,7 @@ export function ModUpdateDetailsModal({
               />
             ),
           },
-        ]}
+        ].filter((item) => item !== false)}
       />
     </Modal>
   );
@@ -223,12 +228,20 @@ function ChangesTab({
   const installedSourceFailed = source?.installedStatus === 'failed';
 
   if (sourceFailed || installedSourceFailed) {
+    // A source served unlike the revision its catalog lists is served the same
+    // way to a retry.
+    const mismatched =
+      !installedSourceFailed && source?.error?.code === 'SOURCE_HASH_MISMATCH';
     return (
       <Result
         status="error"
         title={t('general.status.loadingFailedTitle')}
-        subTitle={t('general.status.loadingFailedSubtitle')}
-        extra={[
+        subTitle={
+          mismatched
+            ? t('mod.sourceHashMismatch')
+            : t('general.status.loadingFailedSubtitle')
+        }
+        extra={mismatched ? undefined : [
           <Button
             key="try-again"
             type="primary"

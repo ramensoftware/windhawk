@@ -13,10 +13,10 @@ import {
   type InitialSettingsValue,
 } from '@app/webviewIPCMessages';
 import {
-  faCaretDown,
   faChevronDown,
   faCircleInfo,
   faCompress,
+  faEllipsis,
   faExpand,
   faFile,
   faFolder,
@@ -66,8 +66,11 @@ import {
   describeSetting,
   INT32_MAX,
   INT32_MIN,
+  isKeyUnder,
   parseFloatText,
   parseIntLax,
+  readFloatText,
+  readIntegerText,
   roundToSliderStep,
   settingBounds,
   type SliderRange,
@@ -82,11 +85,15 @@ import {
   optionLabel,
 } from './core/dropdownOptions';
 import {
+  COLOR_LAYOUT,
   type ColorFormat,
   colorTextToPicker,
   isColorFormat,
+  isColorText,
   pickerToColorText,
+  readColorText,
 } from './core/settingColors';
+import { isKnownFontFamily, isPathText, readPathText } from './core/settingFormats';
 import {
   type HotkeyModifiers,
   formatHotkey,
@@ -100,7 +107,6 @@ import {
 } from './core/hotkey';
 import {
   indexAtPrefix,
-  isKeyUnder,
   materializedMaxIndices,
   rewriteKeyAfterMove,
   rewriteKeyAfterRemove,
@@ -260,6 +266,23 @@ const SettingsWrapper = styled.div<{ $density: Density }>`
   overflow-wrap: break-word;
 
   padding-block: var(--whui-settings-form-padding);
+
+  // A layer of its own under the sticky toolbar: antd lifts parts of its
+  // controls (a select's placeholder, a checkbox's input) with a z-index that
+  // would otherwise draw them over the toolbar, or take its clicks.
+  isolation: isolate;
+
+  // A text field holding what its setting does not take is marked as antd
+  // marks a number outside its bounds; a font family the host does not list,
+  // which saves and may be one the mod can use, as a warning instead. Doubled
+  // to outrank the color antd gives a field's input, a select's included.
+  && input[aria-invalid='true'] {
+    color: var(--whui-error);
+  }
+
+  && [data-unlisted='true'] input {
+    color: var(--whui-warning);
+  }
 `;
 
 // The width a control over a short value is held to rather than the row's: a
@@ -1254,8 +1277,11 @@ const SaveSettingsCard = styled(Card) <{ $fullscreen: boolean }>`
     box-shadow: none;
   }
 
+  // Along the bottom only: at the sides it would light the border of the card
+  // it spans.
   &&&[data-stuck] {
     box-shadow: var(--whui-stuck-shadow);
+    clip-path: inset(0 0 -12px 0);
   }
 
   ${({ $fullscreen }) =>
@@ -1573,6 +1599,9 @@ function rowSummaryValues(
 // element it has - which is what hasItems tells apart.
 type ArrayExtent = {
   maxIndex: number;
+  // The last row the draft holds a key under, or -1. A row past it was added but
+  // not filled in, and has no place in the array a move could carry.
+  materializedMaxIndex: number;
   lastItemEmpty: boolean;
   hasItems: boolean;
 };
@@ -1582,8 +1611,9 @@ function arrayExtent(
   keyPrefix: string,
   declaredLength: number
 ): ArrayExtent {
+  const materializedMaxIndex = draftMaxIndices.get(keyPrefix) ?? -1;
   const maxIndex = Math.max(
-    draftMaxIndices.get(keyPrefix) ?? -1,
+    materializedMaxIndex,
     arrayItemMaxIndex[keyPrefix] ?? 0,
     readOnly ? declaredLength - 1 : -1
   );
@@ -1592,7 +1622,12 @@ function arrayExtent(
   // out holds nothing, whatever key the edit left behind.
   const lastItemEmpty = (canonicalMaxIndices.get(keyPrefix) ?? -1) < maxIndex;
 
-  return { maxIndex, lastItemEmpty, hasItems: maxIndex > 0 || !lastItemEmpty };
+  return {
+    maxIndex,
+    materializedMaxIndex,
+    lastItemEmpty,
+    hasItems: maxIndex > 0 || !lastItemEmpty,
+  };
 }
 
 // What each marked state is called, for the reader that has the row's words but
@@ -1906,38 +1941,94 @@ function SelectSetting({
   );
 }
 
+interface HeldEdit<T> {
+  // The value the edit started from, and the one it last wrote.
+  base: T;
+  written: T;
+  text: string;
+  // What the control is given as its value while the edit runs.
+  shown: string | number | null;
+}
+
 /**
- * antd's InputNumber clamps a value outside its bounds as the field is left,
- * and reports the clamped value as a change. For a stored value outside the
- * declared bounds that would be a write the user never made: the value is
- * shown as it is, marked out of range, and left alone until edited. So until
- * the field has been edited since it was focused, a change is taken only once
- * the field's text no longer spells the value it holds - a typed value is
- * clamped as usual - and a step, which antd reports through onStep after the
- * same change, is taken from there.
+ * A field typed into whose text may spell no value of its setting. While it is
+ * edited, the draft holds what `read` takes the text as, or the value the edit
+ * started from when it takes none, so a save mid-edit takes what leaving would;
+ * leaving only redraws the field from the draft. The field is invalid while its
+ * text is refused, or, unedited, while its value fails `isValue`. A write from
+ * elsewhere, such as a read of the settings landing, ends the edit.
  */
-function useHeldNumberChange(
-  inputRef: React.RefObject<HTMLInputElement | null>,
-  spellsValue: (text: string) => boolean,
-  onChange: (newValue: string | number | null) => void
+function useHeldEdit<T>(
+  value: T,
+  read: (text: string) => T | null,
+  isValue: (value: T) => boolean,
+  onChange: (newValue: T) => void
 ) {
-  const edited = useRef(false);
-  const accept = (newValue: string | number | null) => {
-    edited.current = true;
-    onChange(newValue);
-  };
+  const [edit, setEdit] = useState<HeldEdit<T> | null>(null);
+  const active = edit !== null && edit.written === value ? edit : null;
+  if (edit !== null && active === null) {
+    setEdit(null);
+  }
+
   return {
+    edit: active,
+    invalid: active ? read(active.text) === null : !isValue(value),
+    take: (text: string, shown: string | number | null) => {
+      const base = active ? active.base : value;
+      const next = read(text) ?? base;
+      setEdit({ base, written: next, text, shown });
+      if (next !== value) {
+        onChange(next);
+      }
+    },
+    end: () => setEdit(null),
+  };
+}
+
+/**
+ * useHeldEdit over antd's InputNumber, which writes over its text whenever it
+ * is given a value other than the number it reads there, even mid-typing. So
+ * while an edit runs it is given the last number it reported reading, and the
+ * text is read from onInput; its own changes are taken from a step alone, never
+ * the clamped one it reports as the field is left or Enter is struck.
+ */
+function useHeldNumber<T extends string | number>(
+  value: T,
+  read: (text: string) => T | null,
+  isValue: (value: T) => boolean,
+  onChange: (newValue: T) => void
+) {
+  const held = useHeldEdit(value, read, isValue, onChange);
+  // The number antd reported reading in the text, until onInput takes it.
+  const reported = useRef<string | number | null | undefined>(undefined);
+  const shown = held.edit ? held.edit.shown : value;
+
+  const end = () => {
+    reported.current = undefined;
+    held.end();
+  };
+
+  return {
+    value: shown,
+    invalid: held.invalid,
+    // antd reports the clamp it makes as the field is left after onBlur.
     onFocus: () => {
-      edited.current = false;
+      reported.current = undefined;
     },
     onChange: (newValue: string | number | null) => {
-      const text = inputRef.current?.value;
-      if (!edited.current && text !== undefined && spellsValue(text)) {
-        return;
-      }
-      accept(newValue);
+      reported.current = newValue;
     },
-    onStep: (newValue: string | number) => accept(newValue),
+    onInput: (text: string) => {
+      const reading = reported.current === undefined ? shown : reported.current;
+      reported.current = undefined;
+      held.take(text, reading);
+    },
+    onStep: (newValue: string | number) => {
+      reported.current = undefined;
+      held.take(String(newValue), newValue);
+    },
+    onBlur: end,
+    onPressEnter: end,
   };
 }
 
@@ -1984,6 +2075,11 @@ interface NumberSettingProps {
   readOnly?: boolean;
 }
 
+/**
+ * An integer setting: a number control holding the value to its bounds, the
+ * 32-bit ones where it declares none (see useHeldEdit). Text past a bound is
+ * refused, as is the empty text: an integer setting has no unset value.
+ */
 function NumberSetting({
   value,
   sampleValue,
@@ -1992,12 +2088,16 @@ function NumberSetting({
   onChange,
   readOnly,
 }: NumberSettingProps) {
-  const inputRef = useRef<HTMLInputElement>(null);
-  const held = useHeldNumberChange(
-    inputRef,
-    (text) => parseIntLax(text) === value,
-    (newValue) => onChange(parseIntLax(newValue))
+  const { t } = useSettingsEnv();
+  const field = useHeldNumber(
+    value,
+    (text) => readIntegerText(text, bounds),
+    (stored) => readIntegerText(String(stored), bounds) !== null,
+    onChange
   );
+  const min = bounds?.min ?? INT32_MIN;
+  const max = bounds?.max ?? INT32_MAX;
+  const invalid = !readOnly && field.invalid;
 
   let placeholder: string | undefined;
   if (readOnly) {
@@ -2006,15 +2106,19 @@ function NumberSetting({
 
   const input = (
     <SettingInputNumber
-      ref={inputRef}
-      value={readOnly ? undefined : value}
-      min={bounds?.min ?? INT32_MIN}
-      max={bounds?.max ?? INT32_MAX}
-      onFocus={held.onFocus}
-      onChange={held.onChange}
-      onStep={held.onStep}
+      value={readOnly ? undefined : field.value}
+      min={min}
+      max={max}
+      onFocus={field.onFocus}
+      onChange={field.onChange}
+      onInput={field.onInput}
+      onStep={field.onStep}
+      onBlur={field.onBlur}
+      onPressEnter={field.onPressEnter}
       readOnly={readOnly}
       placeholder={placeholder}
+      aria-invalid={invalid || undefined}
+      title={invalid ? t('modDetails.settings.integerExpected', { min, max }) : undefined}
     />
   );
 
@@ -2048,12 +2152,27 @@ interface FloatSettingProps {
   readOnly?: boolean;
 }
 
+// What a decimal field takes, as its hint names it.
+function floatHint(t: SettingsTreeEnv['t'], bounds: SettingBounds | undefined): string {
+  const { min, max } = bounds ?? {};
+  if (min !== undefined && max !== undefined) {
+    return t('modDetails.settings.numberExpectedBetween', { min, max });
+  }
+  if (min !== undefined) {
+    return t('modDetails.settings.numberExpectedAtLeast', { min });
+  }
+  if (max !== undefined) {
+    return t('modDetails.settings.numberExpectedAtMost', { max });
+  }
+  return t('modDetails.settings.numberExpected');
+}
+
 /**
- * A `$float` setting: a number control over the text the setting is held as.
- * The text is kept as typed while the field is being edited - a long decimal
- * run through a double at every keystroke would drift - and tidied to the
- * number's shortest spelling once it is left, the spelling the mod's declared
- * default is in.
+ * A `$float` setting: a number control over the text the setting is held as,
+ * holding it to its bounds (see useHeldEdit). The draft holds the number's
+ * shortest spelling, the one the mod's declared default is in, while the text
+ * is kept as typed until the field is left. The empty text is refused, as an
+ * integer's is; an unset setting holds it, and is not marked for it.
  */
 function FloatSetting({
   value,
@@ -2063,31 +2182,31 @@ function FloatSetting({
   onChange,
   readOnly,
 }: FloatSettingProps) {
-  const inputRef = useRef<HTMLInputElement>(null);
-  const held = useHeldNumberChange(
-    inputRef,
-    (text) => parseFloatText(text) === parseFloatText(value),
-    (newValue) => onChange(newValue === null ? '' : String(newValue))
+  const { t } = useSettingsEnv();
+  const field = useHeldNumber(
+    value,
+    (text) => readFloatText(text, bounds),
+    (stored) => stored === '' || readFloatText(stored, bounds) !== null,
+    onChange
   );
+  const invalid = !readOnly && field.invalid;
 
   const input = (
     <SettingInputNumber
-      ref={inputRef}
       stringMode
-      value={readOnly ? undefined : value}
+      value={readOnly ? undefined : field.value}
       min={bounds?.min === undefined ? undefined : String(bounds.min)}
       max={bounds?.max === undefined ? undefined : String(bounds.max)}
-      onFocus={held.onFocus}
-      onChange={held.onChange}
-      onStep={held.onStep}
-      onBlur={() => {
-        const parsed = parseFloatText(value);
-        if (parsed !== null && String(parsed) !== value) {
-          onChange(String(parsed));
-        }
-      }}
+      onFocus={field.onFocus}
+      onChange={field.onChange}
+      onInput={field.onInput}
+      onStep={field.onStep}
+      onBlur={field.onBlur}
+      onPressEnter={field.onPressEnter}
       readOnly={readOnly}
       placeholder={readOnly ? sampleValue : undefined}
+      aria-invalid={invalid || undefined}
+      title={invalid ? floatHint(t, bounds) : undefined}
     />
   );
 
@@ -2096,8 +2215,8 @@ function FloatSetting({
     return input;
   }
   const step = sliderStep(range, true);
-  // The handle rests at the low end over text spelling no number: an unset
-  // setting, or a field cleared mid-edit.
+  // The handle rests at the low end over text spelling no number, such as an
+  // unset setting's.
   const number = parseFloatText(readOnly ? sampleValue : value) ?? range.min;
   return (
     <SliderControlRow>
@@ -2111,6 +2230,25 @@ function FloatSetting({
       {input}
     </SliderControlRow>
   );
+}
+
+/**
+ * useHeldEdit over a text field, which shows the text typed until it is left.
+ */
+function useHeldText(
+  value: string,
+  read: (text: string) => string | null,
+  isValue: (value: string) => boolean,
+  onChange: (newValue: string) => void
+) {
+  const held = useHeldEdit(value, read, isValue, onChange);
+
+  return {
+    value: held.edit ? held.edit.text : value,
+    invalid: held.invalid,
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => held.take(e.target.value, null),
+    onBlur: held.end,
+  };
 }
 
 // Where the picker starts from for a value that spells no color: opaque black
@@ -2131,11 +2269,15 @@ interface ColorSettingProps {
 
 /**
  * A color setting: a swatch opening a picker, beside the text field holding the
- * raw value. The two are one value read two ways - the picker writes `#` and
- * uppercase hex in the declared layout, and the swatch reads whatever the text
- * holds, leniently, so a value typed without the `#` or shipped in lowercase
- * draws its color and is rewritten only by a pick. The preview draws the swatch and
- * the text, with nothing to open.
+ * value. The picker writes `#` and uppercase hex in the declared layout, and the
+ * swatch reads the value leniently, so one shipped without the `#` or in
+ * lowercase draws its color.
+ *
+ * The field writes each color its text tidies to (`123` to `#112233`; see
+ * useHeldEdit). Text spelling no color is marked, as is a value it holds
+ * without an edit - stored by hand, or before the mod took the format - that
+ * the format does not take. The preview draws the swatch and the text, with
+ * nothing to open.
  */
 function ColorSetting({
   value,
@@ -2146,6 +2288,13 @@ function ColorSetting({
   readOnly,
 }: ColorSettingProps) {
   const { t } = useSettingsEnv();
+  const field = useHeldText(
+    value,
+    (text) => readColorText(text, format),
+    (stored) => isColorText(stored, format),
+    onChange
+  );
+  const invalid = !readOnly && field.invalid;
 
   const pickerColor = colorTextToPicker(readOnly ? sampleValue : value, format);
   const Picker = format === 'colorArgb' ? HexAlphaColorPicker : HexColorPicker;
@@ -2196,10 +2345,17 @@ function ColorSetting({
       <SettingControlField>
         {/* The bare sample, as a number's: the labeled form does not fit. */}
         <InputWithContextMenu
-          value={readOnly ? undefined : value}
-          onChange={(e) => onChange(e.target.value)}
+          value={readOnly ? undefined : field.value}
+          onChange={field.onChange}
+          onBlur={field.onBlur}
           readOnly={readOnly}
           placeholder={readOnly ? sampleValue : undefined}
+          aria-invalid={invalid || undefined}
+          title={
+            invalid
+              ? t('modDetails.settings.colorExpected', { layout: COLOR_LAYOUT[format] })
+              : undefined
+          }
         />
       </SettingControlField>
     </ColorControlRow>
@@ -2219,10 +2375,12 @@ interface FilePathSettingProps {
 /**
  * A `filePath` or `folderPath` setting: a Browse that asks the host to pick a
  * file or a folder - the webview has no way to learn a path of its own - beside
- * the text field holding the path, which can be typed into. The Browse is an
- * icon of what it picks, named in its tooltip. A dismissed dialog changes
- * nothing. The preview draws the text alone: there is no host to ask, and
- * nothing to write.
+ * the text field holding the path. The field writes each absolute path its text
+ * spells, the quotes Explorer's "Copy as path" adds dropped (see
+ * useHeldEdit), and a path that is not absolute, typed or stored, is marked.
+ * The Browse is an icon of what it picks, named in its tooltip. A dismissed
+ * dialog changes nothing. The preview draws the text alone: there is no host
+ * to ask, and nothing to write.
  */
 function FilePathSetting({
   value,
@@ -2234,6 +2392,8 @@ function FilePathSetting({
 }: FilePathSettingProps) {
   const { t } = useSettingsEnv();
   const [browsing, setBrowsing] = useState(false);
+  const field = useHeldText(value, readPathText, isPathText, onChange);
+  const invalid = !readOnly && field.invalid;
 
   const browseLabel = t(
     folder ? 'modDetails.settings.browseFolder' : 'modDetails.settings.browseFile'
@@ -2266,11 +2426,16 @@ function FilePathSetting({
         />
       )}
       <SettingControlField>
-        <StringSetting
-          value={value}
-          sampleValue={sampleValue}
-          onChange={onChange}
+        <InputWithContextMenu
+          placeholder={
+            sampleValue ? t('modDetails.settings.sampleValue') + `: ${sampleValue}` : undefined
+          }
+          value={readOnly ? undefined : field.value}
+          onChange={field.onChange}
+          onBlur={field.onBlur}
           readOnly={readOnly}
+          aria-invalid={invalid || undefined}
+          title={invalid ? t('modDetails.settings.pathExpected') : undefined}
         />
       </SettingControlField>
     </SettingControlRow>
@@ -2291,8 +2456,9 @@ interface FontFamilySettingProps {
  * A `fontFamily` setting: a text field completed over the families the host
  * lists. A click lists every family; the text typed since the field was focused
  * narrows the list by case-insensitive substring. Free text is allowed, so a
- * family the host could not list still types in. The preview draws the declared
- * name in the family itself, as far as the viewer's browser has it.
+ * family the host could not list still types in, marked as a warning. The
+ * preview draws the declared name in the family itself, as far as the viewer's
+ * browser has it.
  */
 function FontFamilySetting({
   value,
@@ -2333,6 +2499,7 @@ function FontFamilySetting({
       onSelect={() => setTyped(null)}
       onChange={(newValue) => onChange(String(newValue ?? ''))}
       placeholder={sampleValue ? t('modDetails.settings.sampleValue') + `: ${sampleValue}` : undefined}
+      data-unlisted={!isKnownFontFamily(value, families) || undefined}
       data-testid="mod-setting-font-family"
     />
   );
@@ -3060,6 +3227,7 @@ function arraySlice(
 function sameArraySlice(a: ArraySlice, b: ArraySlice): boolean {
   return (
     a.maxIndex === b.maxIndex &&
+    a.materializedMaxIndex === b.materializedMaxIndex &&
     a.lastItemEmpty === b.lastItemEmpty &&
     a.hasItems === b.hasItems &&
     sameRows(a.elements, b.elements)
@@ -3200,6 +3368,7 @@ const ArraySettings = memo(function ArraySettings({
   // left behind on it.
   const {
     maxIndex: maxArrayIndex,
+    materializedMaxIndex,
     lastItemEmpty: lastArrayItemEmpty,
     hasItems,
     elements,
@@ -3274,10 +3443,10 @@ const ArraySettings = memo(function ArraySettings({
     return () => clearTimeout(timer);
   }, [moved]);
 
-  const canReorder = !readOnly && maxArrayIndex > 0;
+  const canReorder = !readOnly && materializedMaxIndex > 0;
 
   const moveItem = (from: number, to: number) => {
-    if (to >= 0 && to <= maxArrayIndex && to !== from) {
+    if (to >= 0 && to <= materializedMaxIndex && to !== from) {
       onMoveArrayItem(keyPrefix, from, to);
       setMoved((current) => ({ index: to, flash: current ? 1 - current.flash : 0 }));
     }
@@ -3286,8 +3455,9 @@ const ArraySettings = memo(function ArraySettings({
   // Which row of this array a point of the page is in, or null for a point in
   // none of them. Climbing finds the row of this array holding the point, so a
   // row of a nested array belongs to that array rather than to this one. The row
-  // under the buttons is not an element, so reaching it means the end of the
-  // array. Climbed by hand rather than asked for as a selector: a key is the mod
+  // under the buttons is not an element, and a row added but not filled in has
+  // no place a move could carry, so reaching either means the last row that
+  // does. Climbed by hand rather than asked for as a selector: a key is the mod
   // author's, and one holding a quote would be a selector that does not parse.
   const arrayRowIndexAt = (target: EventTarget | null) => {
     for (
@@ -3297,7 +3467,7 @@ const ArraySettings = memo(function ArraySettings({
     ) {
       if (node.getAttribute('data-array-row') === keyPrefix) {
         const index = parseIntLax(node.getAttribute('data-array-row-index'));
-        return index === -1 ? maxArrayIndex : index;
+        return index === -1 || index > materializedMaxIndex ? materializedMaxIndex : index;
       }
     }
 
@@ -3480,8 +3650,8 @@ const ArraySettings = memo(function ArraySettings({
               initialSettingItemExtra={initialSettingItemExtra}
               value={element.value}
               itemsAreValues={itemsAreValues}
-              canReorder={canReorder}
-              isLast={index === maxArrayIndex}
+              canReorder={canReorder && index <= materializedMaxIndex}
+              isLast={index === materializedMaxIndex}
               hasItems={hasItems}
               folded={element.folded}
               summary={element.summary}
@@ -3699,7 +3869,7 @@ const ArrayItemRow = memo(function ArrayItemRow({
                   onOpenChange={(open) => onMenuOpenChange(elementKey, open)}
                 >
                   <ArraySettingsDropdownOptionsButton data-testid="mod-setting-array-item-menu">
-                    <StaticIcon icon={faCaretDown} />
+                    <StaticIcon icon={faEllipsis} />
                   </ArraySettingsDropdownOptionsButton>
                 </DropdownModal>
               )}
@@ -4240,6 +4410,7 @@ export function ModDetailsSettingsView({
         $fullscreen={isFullscreen}
         variant="borderless"
         size="small"
+        data-testid="mod-settings-toolbar"
       >
         <SaveSettingsHeader>
           {readOnly ? (

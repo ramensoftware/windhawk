@@ -3,8 +3,11 @@
 //! `fetchModVersions` / `fetchRepoModSource` emit no progress, so the async
 //! invoke drains straight to the terminal event). The catalog is passed through
 //! verbatim - the core returns it unchanged (protocol/repo.rs), so `repo list`
-//! navigates the catalog `Value` and re-emits `metadata`/`details` as-is rather
-//! than round-tripping them through a typed DTO that would drop unknown fields.
+//! navigates the catalog `Value` and re-emits `metadata`/`details`, and an
+//! external entry's `source`/`pullRequest`, as-is rather than round-tripping
+//! them through a typed DTO that would drop unknown fields.
+//! When the core merged the external catalog in, its submissions are listed
+//! under their `external@` ids beside the catalog mods.
 
 use std::io::{self, Write};
 
@@ -21,7 +24,9 @@ use crate::commands::parse::{parse_mod_source, reject_initial_settings_error, re
 use crate::commands::render::{
     MetadataHeader, write_description_and_readme, write_metadata_header,
 };
-use crate::commands::{app_settings, check_for_updates, language, warn_load_errors};
+use crate::commands::{
+    app_settings, check_for_updates, is_external_id, language, warn_load_errors,
+};
 use crate::error::CliError;
 use crate::output::CommandResult;
 
@@ -44,13 +49,28 @@ fn list(env: &Environment, args: RepoListArgs) -> Result<Box<dyn CommandResult>,
     let settings = app_settings(env)?;
 
     // Network read; the catalog is returned verbatim (no progress events).
+    let external = match (args.external, args.no_external) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
     let catalog = env.core.invoke_async(
         "fetchCatalog",
         &FetchCatalogParams {
             language: language(&settings),
+            external,
         },
         |_| {},
     )?;
+    let external_catalog = catalog.get("externalCatalog").cloned();
+    if let Some(status) = &external_catalog
+        && status.get("loaded") != Some(&Value::Bool(true))
+    {
+        env.logger.warn(&format!(
+            "The external catalog could not be fetched, so its mods are not listed: {}",
+            str_field(status, "error")
+        ));
+    }
 
     // Record the catalog's latest versions in the user profile so it stays in
     // sync across GUI/CLI access. Unlike the GUI, the CLI posts no tray "new
@@ -117,10 +137,15 @@ fn list(env: &Environment, args: RepoListArgs) -> Result<Box<dyn CommandResult>,
             metadata,
             details,
             installed: installed_json,
+            source: entry.get("source").cloned(),
+            pull_request: entry.get("pullRequest").cloned(),
         });
     }
 
-    Ok(Box::new(RepoListResult { mods: rows }))
+    Ok(Box::new(RepoListResult {
+        mods: rows,
+        external_catalog,
+    }))
 }
 
 struct RepoRow {
@@ -128,10 +153,17 @@ struct RepoRow {
     metadata: Value,
     details: Value,
     installed: Option<Value>,
+    /// An external entry's `source`, whose `sha256` its flag is keyed by.
+    source: Option<Value>,
+    /// An external entry's `pullRequest`.
+    pull_request: Option<Value>,
 }
 
 struct RepoListResult {
     mods: Vec<RepoRow>,
+    /// The catalog's `externalCatalog`, present when the core fetched the
+    /// external catalog.
+    external_catalog: Option<Value>,
 }
 
 impl CommandResult for RepoListResult {
@@ -144,6 +176,12 @@ impl CommandResult for RepoListResult {
                 obj.insert("id".to_owned(), Value::String(row.id.clone()));
                 obj.insert("metadata".to_owned(), row.metadata.clone());
                 obj.insert("details".to_owned(), row.details.clone());
+                if let Some(source) = &row.source {
+                    obj.insert("source".to_owned(), source.clone());
+                }
+                if let Some(pull_request) = &row.pull_request {
+                    obj.insert("pullRequest".to_owned(), pull_request.clone());
+                }
                 // `installed` is present only with --with-installed and an
                 // installed mod (matches JSON.stringify omitting undefined).
                 if let Some(installed) = &row.installed {
@@ -152,7 +190,11 @@ impl CommandResult for RepoListResult {
                 Value::Object(obj)
             })
             .collect();
-        json!({ "mods": mods })
+        let mut data = json!({ "mods": mods });
+        if let Some(external_catalog) = &self.external_catalog {
+            data["externalCatalog"] = external_catalog.clone();
+        }
+        data
     }
 
     fn write_text(&self, out: &mut dyn Write) -> io::Result<()> {
@@ -166,8 +208,18 @@ impl CommandResult for RepoListResult {
             };
             write!(out, "{}\t{}\t{}{}", row.id, version, name, marker)?;
             // The core's decode of the flag, so a mod is marked exactly when the
-            // sync behind this listing takes the version it lists as flagged.
-            if let NukeFlag::Flagged(reason) = NukeFlag::of(&row.details, Some(version.as_str())) {
+            // sync behind this listing takes the version it lists as flagged:
+            // a submission's by the revision it lists.
+            let flagged_by = if is_external_id(&row.id) {
+                write!(out, "\t[external]")?;
+                row.source
+                    .as_ref()
+                    .and_then(|source| source.get("sha256"))
+                    .and_then(Value::as_str)
+            } else {
+                Some(version.as_str())
+            };
+            if let NukeFlag::Flagged(reason) = NukeFlag::of(&row.details, flagged_by) {
                 write!(out, "\t[nuked: {reason}]")?;
             }
             writeln!(out)?;
@@ -276,6 +328,7 @@ fn show(
         &FetchRepoModSourceParams {
             mod_id: id.to_owned(),
             version: version.map(str::to_owned),
+            revision: None,
         },
         |_| {},
     )?;
@@ -387,14 +440,19 @@ mod render_tests {
                     metadata: json!({ "id": "alpha", "version": "1.0", "name": "Alpha" }),
                     details: json!({ "users": 5 }),
                     installed: None,
+                    source: None,
+                    pull_request: None,
                 },
                 RepoRow {
                     id: "beta".to_owned(),
                     metadata: json!({ "id": "beta", "version": "2.0", "name": "Beta" }),
                     details: json!({}),
                     installed: Some(json!({ "metadata": null, "config": null, "userRating": 0 })),
+                    source: None,
+                    pull_request: None,
                 },
             ],
+            external_catalog: None,
         };
         assert_eq!(
             render_text(&result),
@@ -404,7 +462,48 @@ mod render_tests {
         // metadata/details pass through verbatim; `installed` only on beta.
         assert_eq!(json["mods"][0]["details"], json!({ "users": 5 }));
         assert_eq!(json["mods"][0].get("installed"), None);
+        assert_eq!(json["mods"][0].get("source"), None);
         assert!(json["mods"][1]["installed"].is_object());
+        assert_eq!(json.get("externalCatalog"), None);
+    }
+
+    #[test]
+    fn repo_list_marks_an_external_mod_and_reads_its_flag_by_revision() {
+        let listed = "a".repeat(64);
+        let source = json!({ "url": "https://example.com/a.wh.cpp", "sha256": listed });
+        let pull_request = json!("https://github.com/ramensoftware/windhawk-mods/pull/1");
+        let row = |id: &str, details: Value| RepoRow {
+            id: id.to_owned(),
+            metadata: json!({ "version": "1.0", "name": "Sub" }),
+            details,
+            installed: None,
+            source: Some(source.clone()),
+            pull_request: Some(pull_request.clone()),
+        };
+        let result = RepoListResult {
+            mods: vec![
+                row("external@a", json!({ "users": 3 })),
+                row(
+                    "external@b",
+                    json!({ "nuked": { listed.clone(): "Payload" } }),
+                ),
+                // A flag keyed by the version label is no flag of the revision.
+                row("external@c", json!({ "nuked": { "1.0": "Payload" } })),
+            ],
+            external_catalog: Some(json!({ "loaded": true })),
+        };
+        assert_eq!(
+            render_text(&result),
+            "external@a\t1.0\tSub\t[external]\n\
+             external@b\t1.0\tSub\t[external]\t[nuked: Payload]\n\
+             external@c\t1.0\tSub\t[external]\n"
+        );
+        let json = result.json_data();
+        assert_eq!(json["externalCatalog"], json!({ "loaded": true }));
+        // The source and pull request as served, so a flag keyed by revision
+        // can be read from the JSON too.
+        assert_eq!(json["mods"][1]["source"], source);
+        assert_eq!(json["mods"][1]["pullRequest"], pull_request);
     }
 
     #[test]
@@ -414,6 +513,8 @@ mod render_tests {
             metadata: json!({ "id": id, "version": "1.0", "name": id }),
             details,
             installed: None,
+            source: None,
+            pull_request: None,
         };
         let result = RepoListResult {
             mods: vec![
@@ -426,6 +527,7 @@ mod render_tests {
                 row("delta", json!({ "nuked": { "1.0": "Crashes" } })),
                 row("epsilon", json!({ "nuked": { "0.9": "Crashes" } })),
             ],
+            external_catalog: None,
         };
         // The reason as the sync stores it, on one line. An empty reason flags
         // nothing, a malformed one is read neither way, and a reason keyed by

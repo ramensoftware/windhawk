@@ -5,7 +5,7 @@
 //! leaves behind the artifact a zero-exit run names with `-o`, so a caller that
 //! checks its compiler produced something sees what a real one would.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use windhawk_core_ports::{
@@ -37,6 +37,9 @@ pub struct FakeProcesses {
     /// returning a killed child only once `WhCoreCancel` fires - so the
     /// compiler cancel path (kill + unlink pending) is exercisable.
     block_until_canceled: Arc<Mutex<bool>>,
+    /// While true, `run_capture` waits (up to a generous timeout) before it
+    /// returns, so a test can change state while a run is in flight.
+    held: Arc<(Mutex<bool>, Condvar)>,
     /// Where a zero-exit run writes the file it was told to produce. Set, the
     /// fake models the half of a compiler its caller checks for: that the
     /// artifact named by `-o` is on disk afterwards.
@@ -55,6 +58,7 @@ impl FakeProcesses {
             }))),
             detached_fault: Arc::new(Mutex::new(None)),
             block_until_canceled: Arc::new(Mutex::new(false)),
+            held: Arc::new((Mutex::new(false), Condvar::new())),
             output_files: Arc::new(Mutex::new(None)),
         }
     }
@@ -87,6 +91,20 @@ impl FakeProcesses {
             .block_until_canceled
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = block;
+    }
+
+    /// Make every `run_capture` wait for [`release`](Self::release) before it
+    /// returns. The call is recorded before the wait, so `calls` shows when a
+    /// run is in flight.
+    pub fn hold(&self) {
+        *self.held.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    /// Let the held runs return, and every later one return at once.
+    pub fn release(&self) {
+        let (held, released) = &*self.held;
+        *held.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        released.notify_all();
     }
 
     /// Make `spawn_detached` fail (the installer launch-failure path).
@@ -136,6 +154,13 @@ impl Processes for FakeProcesses {
             // arrives. The bounded wait keeps a mis-driven test from hanging.
             cancel.wait(Duration::from_secs(10));
         }
+        let (held, released) = &*self.held;
+        let held = held.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            released
+                .wait_timeout_while(held, Duration::from_secs(10), |held| *held)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         let result = self
             .result
             .lock()

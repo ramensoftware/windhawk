@@ -12,6 +12,7 @@ pub mod hotkey;
 pub mod logwindow;
 pub mod mods;
 pub mod repo;
+pub mod startup;
 pub mod update;
 pub mod userdata;
 
@@ -20,6 +21,30 @@ use windhawk_core_host::{HostError, SessionApiExt};
 use windhawk_core_protocol::{AppSettings, ErrorCode, WireError};
 
 use crate::ipc::bridge::BridgeCtx;
+
+/// The storage-id prefixes of a locally-authored and an external mod. The shell
+/// has no edge to `domain`, so the prefix rules are restated once, here.
+const LOCAL_PREFIX: &str = "local@";
+const EXTERNAL_PREFIX: &str = "external@";
+
+/// A storage id with its prefix stripped, once: the id its source declares.
+pub(crate) fn bare_mod_id(id: &str) -> &str {
+    id.strip_prefix(LOCAL_PREFIX)
+        .or_else(|| id.strip_prefix(EXTERNAL_PREFIX))
+        .unwrap_or(id)
+}
+
+pub(crate) fn is_external_mod_id(id: &str) -> bool {
+    id.starts_with(EXTERNAL_PREFIX)
+}
+
+/// Whether `a` and `b` are the two members of one family: a catalog mod `x` and
+/// its submission `external@x`, in either order.
+pub(crate) fn same_family(a: &str, b: &str) -> bool {
+    let catalog = |id: &str| !id.starts_with(LOCAL_PREFIX) && !is_external_mod_id(id);
+    let pair = (is_external_mod_id(a) && catalog(b)) || (catalog(a) && is_external_mod_id(b));
+    pair && bare_mod_id(a) == bare_mod_id(b)
+}
 
 /// Read the app settings once, typed (`getAppSettings`). Non-caching, like the
 /// CLI's per-call read: the command inputs `language` / `check_for_updates` derive
@@ -62,4 +87,27 @@ pub(crate) fn dialog_error(message: &str) -> HostError {
         ErrorCode::Internal,
         format!("file dialog: {message}"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_family_is_a_catalog_mod_and_its_submission() {
+        assert_eq!(bare_mod_id("external@x"), "x");
+        assert_eq!(bare_mod_id("local@x"), "x");
+        assert_eq!(bare_mod_id("external@local@x"), "local@x");
+        assert!(same_family("x", "external@x"));
+        assert!(same_family("external@x", "x"));
+        for (a, b) in [
+            ("x", "x"),
+            ("x", "external@y"),
+            ("x", "local@x"),
+            ("local@x", "external@x"),
+            ("external@x", "external@x"),
+        ] {
+            assert!(!same_family(a, b), "{a} {b}");
+        }
+    }
 }

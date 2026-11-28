@@ -25,12 +25,13 @@ function renderModLink(href: string, children: ReactNode) {
 
 interface Props {
   markdown: string;
-  isLocalMod?: boolean;
+  isCatalogMod?: boolean;
 }
 
-function ModDetailsReadme({ markdown, isLocalMod }: Props) {
-  // Only use custom components for non-local mods to transform image URLs.
-  const customComponents: Components | undefined = isLocalMod ? undefined : {
+function ModDetailsReadme({ markdown, isCatalogMod = true }: Props) {
+  // Only use custom components for catalog mods to transform image URLs: the
+  // image proxy holds the images of the catalog's readmes alone.
+  const customComponents: Components | undefined = !isCatalogMod ? undefined : {
     img: ({ node, src, alt, ...props }) => {
       let transformedSrc = src;
 

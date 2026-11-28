@@ -14,6 +14,12 @@ import {
 } from '@app/webviewIPCMessages';
 import * as yaml from 'js-yaml';
 import type { useTranslation } from 'react-i18next';
+import { COLOR_LAYOUT, isColorFormat } from './settingColors';
+import {
+  checkedFormat,
+  type CheckedFormat,
+  isFormatValue,
+} from './settingFormats';
 
 // ============================================================================
 // Type Definitions
@@ -38,9 +44,19 @@ export interface NestedSettings {
   [key: string]: NestedValue;
 }
 
+/**
+ * A translated phrase: its key and the values it interpolates.
+ */
+export type Phrase = {
+  i18nKey: string;
+  values?: Record<string, string | number>;
+};
+
 export interface TypeMismatchError {
   key: string;
-  expected: string;
+  // A YAML type's name, which a document spells the same in any language, or a
+  // phrase.
+  expected: string | Phrase;
   actual: string;
 }
 
@@ -87,20 +103,70 @@ export function withinBounds(value: number, bounds: SettingBounds | undefined): 
 }
 
 /**
- * The range as a mismatch names it beside the type: `between 1 and 5`,
- * `at least 0.5`, `at most 1`; empty for no bounds.
+ * The value an integer setting's text writes, or null for text spelling none
+ * the setting takes: anything but digits under an optional sign, or a number
+ * past 32 bits or outside the bounds.
  */
-export function describeBounds(bounds: SettingBounds | undefined): string {
-  if (bounds?.min !== undefined && bounds.max !== undefined) {
-    return `between ${bounds.min} and ${bounds.max}`;
+export function readIntegerText(text: string, bounds: SettingBounds | undefined): number | null {
+  const trimmed = text.trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) {
+    return null;
   }
-  if (bounds?.min !== undefined) {
-    return `at least ${bounds.min}`;
+  const value = Number(trimmed);
+  return value >= INT32_MIN && value <= INT32_MAX && withinBounds(value, bounds) ? value : null;
+}
+
+/**
+ * The value a `$float` setting's text writes, or null for text spelling none
+ * the setting takes: a number within the bounds, in its shortest spelling.
+ */
+export function readFloatText(text: string, bounds: SettingBounds | undefined): string | null {
+  const value = parseFloatText(text);
+  return value !== null && withinBounds(value, bounds) ? String(value) : null;
+}
+
+const RANGE_PHRASES = {
+  integer: {
+    between: 'modDetails.settings.yamlExpectedIntegerBetween',
+    atLeast: 'modDetails.settings.yamlExpectedIntegerAtLeast',
+    atMost: 'modDetails.settings.yamlExpectedIntegerAtMost',
+  },
+  number: {
+    between: 'modDetails.settings.yamlExpectedNumberBetween',
+    atLeast: 'modDetails.settings.yamlExpectedNumberAtLeast',
+    atMost: 'modDetails.settings.yamlExpectedNumberAtMost',
+  },
+};
+
+/**
+ * A number of the kind within the bounds, as a mismatch names it: `integer
+ * between 1 and 5`, `number at least 0.5`; the bare kind for no bounds.
+ */
+function describeRange(
+  kind: 'integer' | 'number',
+  bounds: SettingBounds | undefined
+): string | Phrase {
+  const { min, max } = bounds ?? {};
+  const phrases = RANGE_PHRASES[kind];
+  if (min !== undefined && max !== undefined) {
+    return { i18nKey: phrases.between, values: { min, max } };
   }
-  if (bounds?.max !== undefined) {
-    return `at most ${bounds.max}`;
+  if (min !== undefined) {
+    return { i18nKey: phrases.atLeast, values: { min } };
   }
-  return '';
+  if (max !== undefined) {
+    return { i18nKey: phrases.atMost, values: { max } };
+  }
+  return kind;
+}
+
+/**
+ * A value of the format, as a mismatch names it.
+ */
+function describeFormat(format: CheckedFormat): Phrase {
+  return isColorFormat(format)
+    ? { i18nKey: 'modDetails.settings.yamlExpectedColor', values: { layout: COLOR_LAYOUT[format] } }
+    : { i18nKey: 'modDetails.settings.yamlExpectedPath' };
 }
 
 /**
@@ -313,6 +379,10 @@ export function parseIntLax(value?: string | number | null) {
   return Number.isNaN(result) ? 0 : result;
 }
 
+// Decimal notation, which a mod's `wcstod` reads as `Number` does. `Number`
+// also takes `0b1` and `0o7`, which `wcstod` reads as 0.
+const DECIMAL_TEXT = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
+
 /**
  * The finite number a `$float` setting's text spells, or null for text that
  * spells none - an empty one included, which is how an unset setting reads. The
@@ -324,11 +394,25 @@ export function parseFloatText(value?: string | number | null): number | null {
     return Number.isFinite(value) ? value : null;
   }
   const text = (value ?? '').trim();
-  if (text === '') {
+  if (!DECIMAL_TEXT.test(text)) {
     return null;
   }
   const parsed = Number(text);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+// A value as a setting of the schema type reads it, an absent one as the type's
+// unset value: equal for two spellings a mod cannot tell apart. A decimal is
+// unset as the empty text, which a mod tells apart from its 0.
+function readAs(type: string | undefined, value: string | number | undefined): string | number {
+  if (type === 'number' || type === 'number[]') {
+    return parseIntLax(value);
+  }
+  const text = (value ?? '').toString();
+  if (type === 'float' || type === 'float[]') {
+    return parseFloatText(value) ?? text;
+  }
+  return text;
 }
 
 /**
@@ -349,6 +433,46 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
  */
 function emptySettingsMap<T extends object>(): T {
   return Object.create(null) as T;
+}
+
+function joinPath(prefix: string, key: string): string {
+  return prefix ? `${prefix}.${key}` : key;
+}
+
+/**
+ * Whether `key` names a setting inside the subtree at `keyPrefix` - the setting
+ * itself, a member of the group it opens, or an element of the array it names.
+ * The empty prefix is the whole tree.
+ */
+export function isKeyUnder(key: string, keyPrefix: string): boolean {
+  return (
+    keyPrefix === '' ||
+    key === keyPrefix ||
+    key.startsWith(keyPrefix + '.') ||
+    key.startsWith(keyPrefix + '[')
+  );
+}
+
+// The path of every `$float` setting, the items of a group and of an object
+// array's template row under their own.
+function floatPaths(
+  settings: InitialSettings,
+  prefix = '',
+  paths = new Set<string>()
+): Set<string> {
+  for (const item of settings) {
+    const path = joinPath(prefix, item.key);
+    const descriptor = describeSetting(item.value);
+    if (item.float) {
+      paths.add(path);
+    } else if (
+      descriptor.kind === SettingType.NestedObject ||
+      descriptor.kind === SettingType.ObjectArray
+    ) {
+      floatPaths(descriptor.children, path, paths);
+    }
+  }
+  return paths;
 }
 
 function toNestedSettings(value: unknown): NestedSettings {
@@ -391,14 +515,20 @@ function settingsKeyPaths(settings: ModSettings): Set<string> {
 export class YamlSchemaValidator {
   private validKeys: Set<string>;
   private typeSchema: Map<string, string>;
-  // The `$min` / `$max` of the number settings that declare them, keyed the
-  // way typeSchema is.
+  // The `$min` / `$max` of the number settings that declare them, and the
+  // format each string setting's value is held to, keyed the way typeSchema is.
   private boundsSchema: Map<string, SettingBounds>;
+  private formatSchema: Map<string, CheckedFormat>;
 
   constructor(initialSettings: InitialSettings) {
     this.validKeys = this.buildValidKeys(initialSettings);
     this.typeSchema = this.buildTypeSchema(initialSettings);
-    this.boundsSchema = this.buildBoundsSchema(initialSettings);
+    this.boundsSchema = this.buildItemSchema(initialSettings, (item) => settingBounds(item));
+    this.formatSchema = this.buildItemSchema(initialSettings, (item, kind) =>
+      kind === SettingType.String || kind === SettingType.StringArray
+        ? checkedFormat(item)
+        : undefined
+    );
   }
 
   private buildValidKeys(settings: InitialSettings, prefix = ''): Set<string> {
@@ -461,24 +591,30 @@ export class YamlSchemaValidator {
     return schema;
   }
 
-  private buildBoundsSchema(
+  /**
+   * What `pick` reads off each item it answers for, keyed by the item's path.
+   * The items of a group and of an object array's template row are walked too,
+   * an object array's rows being drawn with its template.
+   */
+  private buildItemSchema<T>(
     settings: InitialSettings,
+    pick: (item: InitialSettingItem, kind: SettingType) => T | undefined,
     prefix = ''
-  ): Map<string, SettingBounds> {
-    const schema = new Map<string, SettingBounds>();
+  ): Map<string, T> {
+    const schema = new Map<string, T>();
 
     for (const item of settings) {
       const key = prefix ? `${prefix}.${item.key}` : item.key;
-      const bounds = settingBounds(item);
-      if (bounds) {
-        schema.set(key, bounds);
-      }
       const descriptor = describeSetting(item.value);
+      const picked = pick(item, descriptor.kind);
+      if (picked !== undefined) {
+        schema.set(key, picked);
+      }
       if (
         descriptor.kind === SettingType.NestedObject ||
         descriptor.kind === SettingType.ObjectArray
       ) {
-        this.buildBoundsSchema(descriptor.children, key).forEach((nested, nestedKey) =>
+        this.buildItemSchema(descriptor.children, pick, key).forEach((nested, nestedKey) =>
           schema.set(nestedKey, nested)
         );
       }
@@ -519,7 +655,7 @@ export class YamlSchemaValidator {
     }
     return {
       key: fullKey,
-      expected: `${kind} ${describeBounds(bounds)}`,
+      expected: describeRange(kind, bounds),
       actual: String(value),
     };
   }
@@ -657,23 +793,24 @@ export class YamlSchemaValidator {
       return null;
     }
 
-    return { key: fullKey, expected: 'true, false, 0 or 1', actual: this.describeValue(value) };
+    return {
+      key: fullKey,
+      expected: {
+        i18nKey: 'modDetails.settings.yamlExpectedBoolean',
+        values: { val1: 'true', val2: 'false', val3: '0', val4: '1' },
+      },
+      actual: this.describeValue(value),
+    };
   }
 
   /**
-   * A `$float` setting reads a YAML number, or a string spelling one - the form
-   * quoted it, or the store handed back the text it holds - or the empty string
-   * an unset one is written as. Nothing non-finite: `.inf` would be stored as
-   * the text "Infinity", which no mod parses as a number.
+   * A `$float` setting reads a YAML number, or a string - the form quoted it, or
+   * the store handed back the text it holds. Which number the text spells, if
+   * any, is a value rule (see `validateValues`).
    */
   private validateFloat(fullKey: string, value: NestedValue): TypeMismatchError | null {
-    if (value === '') {
+    if (typeof value === 'number' || typeof value === 'string') {
       return null;
-    }
-    const parsed =
-      typeof value === 'number' || typeof value === 'string' ? parseFloatText(value) : null;
-    if (parsed !== null) {
-      return this.rangeError(fullKey, parsed, 'number');
     }
 
     return { key: fullKey, expected: 'number', actual: this.describeValue(value) };
@@ -710,10 +847,149 @@ export class YamlSchemaValidator {
       value >= INT32_MIN &&
       value <= INT32_MAX
     ) {
-      return this.rangeError(fullKey, value, 'integer');
+      return null;
     }
 
-    return { key: fullKey, expected: '32-bit integer', actual: String(value) };
+    return {
+      key: fullKey,
+      expected: { i18nKey: 'modDetails.settings.yamlExpectedInt32' },
+      actual: String(value),
+    };
+  }
+
+  /**
+   * The first value of `flat` a save refuses for what it is rather than for its
+   * type: a number outside its setting's `$min` / `$max`, a decimal's text
+   * spelling no finite number, a color's or a path's text in no shape its
+   * format takes. A value `baseline` holds for the same setting, read as the
+   * mod reads it, passes whatever it is: a value stored before the rule it
+   * breaks stays the user's to keep, and does not hold up the rest of a save.
+   * So does a value the mod declares for it in `defaults`, whatever its own
+   * rules say. A key `baseline` lacks holds the unset value, which is what a mod
+   * reads it as; a key `defaults` lacks declares nothing. The unset value also
+   * passes where the document was written with it from `source` holding nothing
+   * there (see `isSeededUnset`).
+   */
+  validateValues(
+    flat: ModSettings,
+    baseline?: ModSettings,
+    defaults?: ModSettings,
+    source?: ModSettings
+  ): TypeMismatchError | null {
+    for (const [key, value] of Object.entries(flat)) {
+      const error = this.valueError(key, value);
+      if (
+        error &&
+        !(baseline && this.holdsValue(baseline, key, value, true)) &&
+        !(defaults && this.holdsValue(defaults, key, value, false)) &&
+        !(source && this.isSeededUnset(flat, source, key, value))
+      ) {
+        return error;
+      }
+    }
+
+    return null;
+  }
+
+  private valueError(flatKey: string, value: string | number): TypeMismatchError | null {
+    const path = this.declaredPath(flatKey);
+    switch (this.typeSchema.get(path)) {
+      case 'number':
+      case 'number[]':
+        return this.rangeError(flatKey, parseIntLax(value), 'integer');
+
+      // Nothing non-finite: `.inf` would be stored as the text "Infinity", which
+      // no mod parses as a number. Nor the empty text, which a decimal holds
+      // only unset, and which passes where it is unset (see `validateValues`).
+      case 'float':
+      case 'float[]': {
+        const parsed = parseFloatText(value);
+        if (parsed === null) {
+          return { key: flatKey, expected: 'number', actual: this.describeValue(value) };
+        }
+        return this.rangeError(flatKey, parsed, 'number');
+      }
+
+      case 'string':
+      case 'string[]': {
+        const format = this.formatSchema.get(path);
+        if (format && !isFormatValue(format, value.toString())) {
+          return {
+            key: flatKey,
+            expected: describeFormat(format),
+            actual: this.describeValue(value),
+          };
+        }
+        return null;
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Whether `settings` holds `value` for the setting `flatKey` names, as the mod
+   * reads the two: at `flatKey` itself, or at another element of the same array,
+   * where a reorder or a removal moves it. A number reads as the integer it
+   * parses as, a decimal as the number its text spells. With `absentIsUnset`, a
+   * key `settings` lacks holds its type's unset value.
+   */
+  private holdsValue(
+    settings: ModSettings,
+    flatKey: string,
+    value: string | number,
+    absentIsUnset: boolean
+  ): boolean {
+    const path = this.declaredPath(flatKey);
+    const type = this.typeSchema.get(path);
+    const read = readAs(type, value);
+    const held = Object.prototype.hasOwnProperty.call(settings, flatKey)
+      ? settings[flatKey]
+      : undefined;
+    if ((held !== undefined || absentIsUnset) && read === readAs(type, held)) {
+      return true;
+    }
+    return (
+      path !== flatKey &&
+      Object.keys(settings).some(
+        (key) => this.declaredPath(key) === path && readAs(type, settings[key]) === read
+      )
+    );
+  }
+
+  /**
+   * Whether `flat` holds its type's unset value at a key `source` lacks, in a
+   * place a document written from `source` fills with it: a row `source` holds
+   * the rest of, or the one element an emptied array is written with. An element
+   * `source` holds nothing under, beside others of its array, was written by
+   * hand.
+   */
+  private isSeededUnset(
+    flat: ModSettings,
+    source: ModSettings,
+    flatKey: string,
+    value: string | number
+  ): boolean {
+    if (Object.prototype.hasOwnProperty.call(source, flatKey)) {
+      return false;
+    }
+    const type = this.typeSchema.get(this.declaredPath(flatKey));
+    if (readAs(type, value) !== readAs(type, undefined)) {
+      return false;
+    }
+    const sourceKeys = Object.keys(source);
+    const keys = Object.keys(flat);
+    for (const match of flatKey.matchAll(/\[\d+\]/g)) {
+      const array = flatKey.slice(0, match.index ?? 0);
+      const element = array + match[0];
+      if (
+        !sourceKeys.some((key) => isKeyUnder(key, element)) &&
+        keys.some((key) => key.startsWith(`${array}[`) && !isKeyUnder(key, element))
+      ) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private getActualType(value: NestedValue): string {
@@ -1159,20 +1435,28 @@ export class YamlConverter {
     return flat;
   }
 
-  static removeEmptyValues(value: NestedValue): NestedValue {
+  // `floats` are the paths of the `$float` settings, as `path` names the value
+  // within the document: an array's elements under the array's own path.
+  static removeEmptyValues(
+    value: NestedValue,
+    floats: ReadonlySet<string> = new Set(),
+    path = ''
+  ): NestedValue {
     if (Array.isArray(value)) {
-      return this.cleanArray(value);
+      return this.cleanArray(value, floats, path);
     }
 
     if (isPlainObject(value)) {
-      return this.cleanObject(value);
+      return this.cleanObject(value, floats, path);
     }
 
     return value;
   }
 
   private static cleanArray(
-    array: (string | number | boolean | NestedSettings)[]
+    array: (string | number | boolean | NestedSettings)[],
+    floats: ReadonlySet<string>,
+    path: string
   ): (string | number | boolean | NestedSettings)[] {
     // Compact a possibly sparse array
     const compacted = Object.values(array);
@@ -1181,7 +1465,7 @@ export class YamlConverter {
     let lastNonEmpty = 0;
     for (let i = compacted.length - 1; i >= 1; i--) {
       const value = compacted[i];
-      if (!this.isEmptyValue(value)) {
+      if (!this.isEmptyValue(value, floats, path)) {
         lastNonEmpty = i;
         break;
       }
@@ -1194,7 +1478,7 @@ export class YamlConverter {
     const cleaned = trimmed
       .map(value => {
         if (isPlainObject(value)) {
-          return this.cleanObject(value);
+          return this.cleanObject(value, floats, path);
         }
 
         return value;
@@ -1203,20 +1487,36 @@ export class YamlConverter {
     return cleaned;
   }
 
-  private static cleanObject(obj: NestedSettings): NestedSettings {
+  private static cleanObject(
+    obj: NestedSettings,
+    floats: ReadonlySet<string>,
+    path: string
+  ): NestedSettings {
     return Object.fromEntries(
       Object.entries(obj)
-        .map(([key, val]) => [key, this.removeEmptyValues(val)])
+        .map(([key, val]) => [key, this.removeEmptyValues(val, floats, joinPath(path, key))])
     );
   }
 
-  private static isEmptyValue(value: NestedValue): boolean {
+  private static isEmptyValue(
+    value: NestedValue,
+    floats: ReadonlySet<string>,
+    path: string
+  ): boolean {
     if (Array.isArray(value)) {
-      return value.every(v => this.isEmptyValue(v));
+      return value.every(v => this.isEmptyValue(v, floats, path));
     }
 
     if (isPlainObject(value)) {
-      return Object.values(value).every(v => this.isEmptyValue(v));
+      return Object.entries(value).every(([key, v]) =>
+        this.isEmptyValue(v, floats, joinPath(path, key))
+      );
+    }
+
+    // A decimal is unset only as the empty text: its 0 is stored as the text
+    // "0", which a mod reads as a value where it reads an empty text as none.
+    if (floats.has(path)) {
+      return value === '';
     }
 
     // false is the unset state of a boolean the same way 0 is of a number; a
@@ -1232,7 +1532,7 @@ export class YamlConverter {
    */
   static toYaml(settings: ModSettings, initialSettings: InitialSettings): string {
     const nested = this.flatToNested(settings, initialSettings);
-    const cleaned = this.removeEmptyValues(nested);
+    const cleaned = this.removeEmptyValues(nested, floatPaths(initialSettings));
     const yamlText = yaml.dump(cleaned, {
       indent: 2,
       lineWidth: -1,
@@ -1242,16 +1542,35 @@ export class YamlConverter {
     return yamlText.trim() === '{}' ? '' : yamlText;
   }
 
+  private static mismatchMessage(
+    error: TypeMismatchError,
+    t: ReturnType<typeof useTranslation>['t']
+  ): string {
+    const { expected } = error;
+    return t('modDetails.settings.yamlTypeMismatch', {
+      key: error.key,
+      expected: typeof expected === 'string' ? expected : t(expected.i18nKey, expected.values),
+      actual: error.actual,
+    });
+  }
+
   /**
    * `sourceSettings` is the settings the buffer being parsed was generated from;
    * the keys it holds are accepted on top of the schema's own (see
-   * `validateKeys`). Without it a document is held to the schema alone.
+   * `validateKeys`), and a key it lacks may hold its unset value where the
+   * buffer was generated with it (see `validateValues`). Without it a document
+   * is held to the schema alone. `baseline` is the settings a value is let
+   * through the value rules for holding, and `defaults` the mod's declared ones
+   * it is let through for matching; without any of the three every value is
+   * held to them.
    */
   static fromYaml(
     yamlString: string,
     validator: YamlSchemaValidator,
     t: ReturnType<typeof useTranslation>['t'],
     sourceSettings?: ModSettings,
+    baseline?: ModSettings,
+    defaults?: ModSettings,
   ): { settings: ModSettings | null; error: string | null } {
     if (!yamlString.trim()) {
       return { settings: {}, error: null };
@@ -1284,18 +1603,17 @@ export class YamlConverter {
       // Validate types
       const typeError = validator.validateTypes(parsed as NestedSettings);
       if (typeError) {
-        return {
-          settings: null,
-          error: t('modDetails.settings.yamlTypeMismatch', {
-            key: typeError.key,
-            expected: typeError.expected,
-            actual: typeError.actual
-          })
-        };
+        return { settings: null, error: this.mismatchMessage(typeError, t) };
+      }
+
+      const flat = this.nestedToFlat(parsed as NestedSettings);
+      const valueError = validator.validateValues(flat, baseline, defaults, sourceSettings);
+      if (valueError) {
+        return { settings: null, error: this.mismatchMessage(valueError, t) };
       }
 
       return {
-        settings: validator.floatsAsStoredText(this.nestedToFlat(parsed as NestedSettings)),
+        settings: validator.floatsAsStoredText(flat),
         error: null,
       };
     } catch (error) {

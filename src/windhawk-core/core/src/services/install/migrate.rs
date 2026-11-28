@@ -19,12 +19,14 @@ use crate::session::SessionInner;
 
 /// The mod-settings migration (the TS `setModConfig` settings half), for the
 /// global settings and then for every user configuration's, each on its own:
-/// on a fresh install (no previous settings and no pre-existing config) write
-/// the new settings verbatim; otherwise merge the new settings into the
-/// existing ones (the union of the previous initial settings and the current
-/// stored settings, the latter winning) and rewrite only if the merge added
-/// anything. A user configuration missed here would read the new version's
-/// settings as zeros in that user's processes alone.
+/// on a fresh install (no pre-existing config, and no previous source or no
+/// stored settings) write the new settings verbatim; otherwise merge the new
+/// settings into the stored ones ([`merge_mod_settings`]) and rewrite only if
+/// the merge added anything. The TS seeds only without a previous source, but a
+/// source an uninstall left behind with nothing stored would make the merge mark
+/// the old settings as taken and write none of them.
+/// A user configuration missed here would read the new version's settings as
+/// zeros in that user's processes alone.
 pub(super) fn migrate_mod_settings(
     session: &SessionInner,
     storage_id: &str,
@@ -62,40 +64,38 @@ fn migrate_settings_of(
     previous_initial_settings: Option<&Map<String, Value>>,
     config_existed: bool,
 ) -> Result<(), CoreError> {
-    if previous_initial_settings.is_none() && !config_existed {
+    let current = read_mod_settings_in(session, storage_id, target)?;
+    if !config_existed && (previous_initial_settings.is_none() || current.is_empty()) {
         write_mod_settings_in(session, storage_id, target, initial_settings)?;
         return Ok(());
     }
 
-    // existing = {...previous, ...current}: previous first, current overrides a
-    // shared key's value (keeping its position) and appends new ones - the JS
-    // spread, reproduced by `serde_json`'s insertion-ordered `insert`.
-    let mut existing: Map<String, Value> = Map::new();
-    if let Some(prev) = previous_initial_settings {
-        for (k, v) in prev {
-            existing.insert(k.clone(), v.clone());
-        }
-    }
-    for (k, v) in read_mod_settings_in(session, storage_id, target)? {
-        existing.insert(k, v);
-    }
-
-    let (merged, changed) = merge_mod_settings(&existing, initial_settings);
+    let (merged, changed) =
+        merge_mod_settings(&current, previous_initial_settings, initial_settings);
     if changed {
         write_mod_settings_in(session, storage_id, target, &merged)?;
     }
     Ok(())
 }
 
-/// `mergeModSettings`: add each new setting whose array-prefix is not already
-/// present in `existing`, returning the merged map and whether anything was
-/// added.
+/// `mergeModSettings`: add to `current` each new setting whose array-prefix
+/// neither `current` nor `previous` (the old source's initial settings) holds,
+/// returning the merged map and whether anything was added. `previous` only
+/// marks prefixes as taken, so a setting the old version declared and the user
+/// removed - an emptied list, or the entries past a shortened one - stays
+/// removed. The TS also wrote `previous`'s values into the merge, which brought
+/// those back whenever the new version added a setting.
 fn merge_mod_settings(
-    existing: &Map<String, Value>,
+    current: &Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
     new: &Map<String, Value>,
 ) -> (Map<String, Value>, bool) {
-    let existing_prefixes: HashSet<String> = existing.keys().map(|k| name_prefix(k)).collect();
-    let mut merged = existing.clone();
+    let existing_prefixes: HashSet<String> = current
+        .keys()
+        .chain(previous.into_iter().flat_map(Map::keys))
+        .map(|k| name_prefix(k))
+        .collect();
+    let mut merged = current.clone();
     let mut changed = false;
     for (name, value) in new {
         if !existing_prefixes.contains(&name_prefix(name)) {
@@ -180,5 +180,62 @@ pub(super) fn read_previous_engine_settings(
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn map(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            other => panic!("not an object: {other}"),
+        }
+    }
+
+    /// Merge `current` from an old version whose defaults were the list
+    /// [A, B, C] into a new version declaring that list plus `added`.
+    fn merge(current: Value, added: Value) -> (Value, bool) {
+        let list = map(json!({ "items[0].name": "A", "items[1].name": "B", "items[2].name": "C" }));
+        let mut new = list.clone();
+        new.extend(map(added));
+        let (merged, changed) = merge_mod_settings(&map(current), Some(&list), &new);
+        (Value::Object(merged), changed)
+    }
+
+    #[test]
+    fn a_shortened_list_gets_no_default_entries_back() {
+        let shortened = json!({ "items[0].name": "X" });
+        assert_eq!(merge(shortened.clone(), json!({})), (shortened, false));
+        assert_eq!(
+            merge(json!({ "items[0].name": "X" }), json!({ "newOption": 1 })),
+            (json!({ "items[0].name": "X", "newOption": 1 }), true)
+        );
+    }
+
+    #[test]
+    fn an_emptied_list_stays_empty() {
+        assert_eq!(merge(json!({}), json!({})), (json!({}), false));
+        assert_eq!(
+            merge(json!({}), json!({ "newOption": 1 })),
+            (json!({ "newOption": 1 }), true)
+        );
+    }
+
+    #[test]
+    fn a_list_the_old_version_did_not_declare_is_added() {
+        assert_eq!(
+            merge(
+                json!({ "items[0].name": "X" }),
+                json!({ "extras[0].name": "E", "extras[1].name": "F" })
+            ),
+            (
+                json!({ "items[0].name": "X", "extras[0].name": "E", "extras[1].name": "F" }),
+                true
+            )
+        );
     }
 }

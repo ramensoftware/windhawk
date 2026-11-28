@@ -14,7 +14,7 @@
  * message. Kept in lockstep with contract-version.json, which the Rust host reads
  * to check its own constant.
  */
-export const WEBVIEW_IPC_CONTRACT_VERSION = '1.26.0';
+export const WEBVIEW_IPC_CONTRACT_VERSION = '1.31.0';
 
 /**
  * The machine-readable error a reply carries on a command failure (mirrors the
@@ -263,6 +263,61 @@ export function isValidSuppression(value: string): boolean {
   return value === '' || parseSuppression(value) !== null;
 }
 
+/**
+ * The storage-id prefix of an external mod: a submission waiting for review,
+ * which nobody has reviewed, listed by the external catalog and installed as
+ * `external@<id>`. `<id>` and `external@<id>` are one family, of which one member
+ * is installed at a time.
+ */
+export const EXTERNAL_MOD_PREFIX = 'external@';
+
+export function isExternalModId(modId: string): boolean {
+  return modId.startsWith(EXTERNAL_MOD_PREFIX);
+}
+
+/**
+ * What the host's catalog sync offers an installed external mod, in place of the
+ * latestVersion a catalog mod has (an external mod's is always null). Both
+ * offers are by the author of the installed source, and neither is of anything
+ * the catalog flags.
+ *   'revision' - another revision of the submission. `version` is its label,
+ *                for display only: two revisions can carry the same one, and
+ *                `sha256` is what tells them apart. Updating reinstalls
+ *                `external@<id>`.
+ *   'catalog'  - the regular catalog's mod of the same id, whose entry overrides
+ *                the submission. Updating installs `<id>` with `replacesModId:
+ *                'external@<id>'`, keeping its configuration and settings.
+ */
+export type ExternalOffer =
+  | { kind: 'revision'; version: string; sha256: string }
+  | { kind: 'catalog'; version: string };
+
+/**
+ * The offer an external mod is being made, or null: a 'catalog' offer that
+ * `updatesDisabledForVersion` does not suppress, or a 'revision' offer of a
+ * revision other than the installed `sourceSha256`, which only ALL_VERSIONS
+ * suppresses - two revisions can carry one version label, so a pin on it would
+ * refuse every revision that does. The external branch of the update rule,
+ * applied over an installed mod; the host's Rust twin is checked against the
+ * same truth table.
+ */
+export function externalUpdateOffer(
+  offer: ExternalOffer | undefined,
+  sourceSha256: string | undefined,
+  updatesDisabledForVersion: string,
+): ExternalOffer | null {
+  if (offer === undefined) {
+    return null;
+  }
+  if (offer.kind === 'revision') {
+    if (offer.sha256 === sourceSha256) {
+      return null;
+    }
+    return parseSuppression(updatesDisabledForVersion)?.kind === 'all' ? null : offer;
+  }
+  return suppressesUpdateOffer(updatesDisabledForVersion, offer.version) ? null : offer;
+}
+
 export type AppSettings = {
   language: string;
   /**
@@ -281,6 +336,19 @@ export type AppSettings = {
   modTasksDialogDelay: number;
   safeMode: boolean;
   loggingVerbosity: number;
+  /**
+   * Whether external mods - submissions waiting for review, which nobody has
+   * reviewed - are listed and can be installed. Turning it on is refused while
+   * externalModsUnavailable; a front-end confirms it with a warning first.
+   */
+  showExternalMods: boolean;
+  /**
+   * Whether the option is withheld on this machine, so its settings row is
+   * hidden: made unavailable by the mod catalog, not offered by hand
+   * (ExternalModsOptionAvailable in the settings tree), and off. Read-only: no
+   * update writes it.
+   */
+  externalModsUnavailable: boolean;
   engine: {
     loggingVerbosity: number;
     include: string[];
@@ -358,6 +426,16 @@ export type InstalledModProfileFields = {
    */
   latestVersion: string | null;
   userRating: number;
+  /**
+   * An external mod's installed revision: the SHA-256 of its stored source, as
+   * 64 lowercase hex digits. Absent for every other mod.
+   */
+  sourceSha256?: string;
+  /**
+   * The offer the host's catalog sync cached for an external mod (see
+   * externalUpdateOffer). Absent when there is none, and for every other mod.
+   */
+  externalOffer?: ExternalOffer;
 };
 
 // Whether an update is on offer is
@@ -405,6 +483,12 @@ export type AppUISettings = {
   updateIsAvailable: boolean;
   updateIsAvailableBleedingEdge: boolean;
   safeMode: boolean;
+  /**
+   * AppSettings.showExternalMods: explore lists external mods, and the "Source"
+   * filter tells them from catalog mods, only while it is on - even when a host
+   * serves them, which it does while an external mod is installed.
+   */
+  showExternalMods: boolean;
 };
 
 export type InitialSettingsValue =
@@ -646,6 +730,13 @@ export type InstallModData = {
   modSource: string;
   disabled?: boolean;
   loggingEnabled?: boolean;
+  /**
+   * The installed other member of the mod's family - `<id>` for an install of
+   * `external@<id>`, and the reverse - that the install takes the place of,
+   * keeping its configuration, settings and stored files. Only that id is
+   * accepted; the host refuses the install for any other.
+   */
+  replacesModId?: string;
 };
 
 /**
@@ -912,6 +1003,11 @@ export type GetModSourceDataReplyData = {
 export type GetRepositoryModSourceDataData = {
   modId: string;
   version?: string;
+  /**
+   * An `external@` mod's revision (source SHA-256) to read. An entry listing
+   * another fails the read with `MOD_NOT_IN_REPO` rather than serving that one.
+   */
+  revision?: string;
 };
 
 export type GetRepositoryModSourceDataReplyData = {
@@ -923,6 +1019,12 @@ export type GetRepositoryModSourceDataReplyData = {
     readme: string | null;
     initialSettings: InitialSettings | null;
   };
+  /**
+   * Present only on failure: the standard error object the host attaches (the
+   * base reply carries an all-null `data` alongside it). `SOURCE_HASH_MISMATCH`
+   * says the served file is not the listed revision, which a retry does not fix.
+   */
+  error?: WireError;
 };
 
 export type GetModVersionsData = {
@@ -954,6 +1056,57 @@ export type UpdateAppSettingsData = {
 export type UpdateAppSettingsReplyData = {
   appSettings: Partial<AppSettings>;
   succeeded: boolean;
+  /**
+   * Present only on failure: the standard error object the host attaches.
+   */
+  error?: WireError;
+};
+
+/**
+ * getRunAtStartup: whether Windhawk starts when the current user signs in,
+ * which a portable copy does through a shortcut to its own `windhawk.exe
+ * -tray-only` in the user's Startup folder. An installed copy starts by other
+ * means, so the option is a portable copy's alone.
+ */
+export type GetRunAtStartupData = NoData;
+
+/**
+ * `available` is false where the option does not apply - an installed copy, or
+ * a host that does not offer it - and the settings page leaves it out.
+ * `enabled` is whether the Startup folder holds the shortcut and it targets
+ * this copy's windhawk.exe; a shortcut that targets another file is not this
+ * copy's, and reads as disabled.
+ */
+export type GetRunAtStartupReplyData = {
+  available: boolean;
+  enabled: boolean;
+  /**
+   * Present only on failure: the standard error object the host attaches.
+   */
+  error?: WireError;
+};
+
+/**
+ * setRunAtStartup: create the shortcut (`enabled`) or delete it. A shortcut
+ * that targets another file - another portable copy's, say - is replaced only
+ * with `replace`; without it, enabling writes nothing and the reply names that
+ * file. Disabling deletes only a shortcut that targets this copy.
+ */
+export type SetRunAtStartupData = {
+  enabled: boolean;
+  replace?: true;
+};
+
+/**
+ * `enabled` is the state the request left, read as getRunAtStartup reads it.
+ * `conflictPath` is the file the shortcut in the way targets, present when
+ * enabling found one and `replace` was not set; `succeeded` is false then, with
+ * no error attached. It is empty for a shortcut to something that is not a file.
+ */
+export type SetRunAtStartupReplyData = {
+  enabled: boolean;
+  succeeded: boolean;
+  conflictPath?: string;
   /**
    * Present only on failure: the standard error object the host attaches.
    */
@@ -1218,6 +1371,15 @@ export type GetRepositoryModsReplyData = {
         metadataEnglish?: ModMetadata;
         details: RepositoryDetails;
         featured?: boolean;
+        /**
+         * An external entry's source (its key is `external@<id>`): the
+         * commit-pinned URL of the submitted file and its revision hash, which
+         * the host fetches and verifies itself. A details page reads the hash
+         * for the entry's own flag (`details.nuked` keyed by revision hash).
+         */
+        source?: { url: string; sha256: string };
+        /** An external entry's pull request, for "View the submission". */
+        pullRequest?: string;
       };
       /**
        * Present for a listed mod that is on the machine, carrying the same set
@@ -1233,6 +1395,11 @@ export type GetRepositoryModsReplyData = {
       } & InstalledModProfileFields;
     }
   > | null;
+  /**
+   * Why the external catalog the host merged in did not load, when it did not:
+   * the regular catalog is served without its entries.
+   */
+  externalCatalogError?: string;
 };
 
 export type StartUpdateReplyData = {

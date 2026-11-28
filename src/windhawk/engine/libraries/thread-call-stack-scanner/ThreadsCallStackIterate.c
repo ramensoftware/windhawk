@@ -19,6 +19,43 @@
 
 #if defined(_AMD64_) || defined(_ARM64_)
 
+#if defined(_AMD64_)
+static BOOLEAN(NTAPI* g_rtlIsEcCode)(DWORD64 codePointer);
+
+// Past the prolog, RtlVirtualUnwind dereferences the frame register if the
+// unwind info declares one, so it must point into the stack. The exception is
+// an epilog, which this check doesn't detect.
+static BOOL IsFrameRegisterValid(
+    DWORD64 imageBase,
+    const RUNTIME_FUNCTION* function,
+    const CONTEXT* context,
+    DWORD64 stackBase) {
+    // ARM64EC code, which emulated x64 processes on ARM64 run, has ARM64
+    // function entries, without an UNWIND_INFO.
+    if (g_rtlIsEcCode && g_rtlIsEcCode(context->Rip)) {
+        return TRUE;
+    }
+
+    // UNWIND_INFO header: Version:3 Flags:5, SizeOfProlog, CountOfCodes,
+    // FrameRegister:4 FrameOffset:4.
+    const BYTE* unwindInfo = (const BYTE*)(imageBase + function->UnwindData);
+    BYTE sizeOfProlog = unwindInfo[1];
+    BYTE frameRegister = unwindInfo[3] & 0x0F;
+    BYTE frameOffset = unwindInfo[3] >> 4;
+
+    // Within the prolog, the unwinder either ignores the frame register or the
+    // prolog has just set it from RSP.
+    if (frameRegister == 0 ||
+        context->Rip - (imageBase + function->BeginAddress) < sizeOfProlog) {
+        return TRUE;
+    }
+
+    // Rax..R15 are consecutive in CONTEXT, in frame register numbering.
+    DWORD64 frameBase = (&context->Rax)[frameRegister] - 16 * (DWORD64)frameOffset;
+    return frameBase >= context->Rsp && frameBase < stackBase;
+}
+#endif
+
 static BOOL ThreadCallStackIterate(
     HANDLE threadHandle,
     ThreadCallStackIterCallback callback,
@@ -67,6 +104,12 @@ static BOOL ThreadCallStackIterate(
         DWORD64 imageBase;
         RUNTIME_FUNCTION* function = RtlLookupFunctionEntry(context.CONTEXT_PC, &imageBase, NULL);
 
+        // The lookup can block on a lock held by a suspended thread until a
+        // timeout resumes the threads. Don't unwind a thread that's running.
+        if (*abort) {
+            return FALSE;
+        }
+
         DWORD64 prevPc = context.CONTEXT_PC;
         DWORD64 prevSp = context.CONTEXT_SP;
 
@@ -81,9 +124,23 @@ static BOOL ThreadCallStackIterate(
             }
 
 #if defined(_AMD64_)
-            // For X64, return address is at RSP.
-            context.Rip = *(DWORD64*)context.Rsp;
-            context.Rsp += sizeof(DWORD64);
+            if (g_rtlIsEcCode && g_rtlIsEcCode(context.Rip)) {
+                // ARM64EC code keeps the return address in LR, which
+                // ARM64EC_NT_CONTEXT overlays on the low half of St0. The flag
+                // is set for the same reason as on ARM64 below.
+                context.Rip = context.FltSave.FloatRegisters[0].Low;
+                context.ContextFlags |= CONTEXT_UNWOUND_TO_CALL;
+            } else {
+                // For X64, return address is at RSP. Code without unwind info
+                // can use RSP as a general register, so check it first.
+                if (context.Rsp < stackLimit ||
+                    context.Rsp > stackBase - sizeof(DWORD64)) {
+                    break;
+                }
+
+                context.Rip = *(DWORD64*)context.Rsp;
+                context.Rsp += sizeof(DWORD64);
+            }
 #elif defined(_ARM64_)
             // For leaf function on Windows ARM64, return address is at LR(X30).
             // Add CONTEXT_UNWOUND_TO_CALL flag to avoid unwind ambiguity for
@@ -95,6 +152,23 @@ static BOOL ThreadCallStackIterate(
 #error Unsupported Windows 64-bit Architecture
 #endif
         } else {
+#if defined(_AMD64_)
+            if (!IsFrameRegisterValid(imageBase, function, &context, stackBase)) {
+                // Possibly an epilog. Report an incomplete walk, not a finished
+                // one. A stack the TEB doesn't describe, such as a Go goroutine
+                // stack, fails the check outside epilogs too.
+                if (firstIteration &&
+                    context.Rsp >= stackLimit && context.Rsp < stackBase) {
+                    *abort = TRUE;
+                    return FALSE;
+                }
+
+                // E.g. Go 1.25+ runtime.mcall zeroes RBP while its unwind info
+                // declares it as the frame register.
+                break;
+            }
+#endif
+
             void* handlerData;
             DWORD64 establisherFrame;
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.CONTEXT_PC, function, &context, &handlerData, &establisherFrame, NULL);
@@ -308,6 +382,20 @@ static BOOL ThreadCallStackIterate(
     DWORD stackBase = (DWORD)threadInfo.TebBaseAddress->NtTib.StackBase;
     DWORD stackLimit = (DWORD)threadInfo.TebBaseAddress->NtTib.StackLimit;
 
+    // A thread in a system call waits at the stub's ret, so the stub's caller,
+    // e.g. a hook calling the original, is only at [esp]. The code is read with
+    // a system call, since it can be unmapped or a guard page.
+    BYTE opcode;
+    if (NT_SUCCESS(NtReadVirtualMemory(NtCurrentProcess(), (PVOID)context.Eip,
+            &opcode, sizeof(opcode), NULL)) &&
+        (opcode == 0xC3 || opcode == 0xC2) && // ret, ret imm16
+        context.Esp >= stackLimit &&
+        context.Esp <= stackBase - sizeof(DWORD)) {
+        if (!callback(threadHandle, (void*)*(DWORD*)context.Esp, userData)) {
+            return FALSE;
+        }
+    }
+
     DWORD lastStackLimit = stackLimit;
 
     // Walk the stack using the frame-pointer stored in the RBP register.
@@ -343,12 +431,14 @@ static BOOL ThreadsCallStackIterateImpl(
     ThreadCallStackIterCallback callback,
     void* userData,
     DWORD timeout) {
-    BOOL result = TRUE;
+    BOOL result = FALSE;
     DWORD startTime = GetTickCount();
     HANDLE* suspendedHandles = NULL;
     ULONG suspendedHandleCount = 0;
     NTSTATUS status = threadscan_thread_suspend(&suspendedHandles, &suspendedHandleCount, 0);
     if (NT_SUCCESS(status) && suspendedHandles) {
+        result = TRUE;
+
         for (ULONG i = 0; i < suspendedHandleCount; i++) {
             if (!ThreadCallStackIterate(suspendedHandles[i], callback, userData)) {
                 // If the callback returns FALSE, we stop iterating.
@@ -363,6 +453,7 @@ static BOOL ThreadsCallStackIterateImpl(
         }
 
         threadscan_thread_resume(suspendedHandles, suspendedHandleCount);
+        threadscan_thread_free(suspendedHandles, suspendedHandleCount);
     }
 
     return result;
@@ -371,6 +462,13 @@ static BOOL ThreadsCallStackIterateImpl(
 #endif
 
 BOOL ThreadsCallStackInitialize() {
+#if defined(_AMD64_)
+    // GetProcAddress can take the loader lock, so it can't run while threads
+    // are suspended.
+    g_rtlIsEcCode = (BOOLEAN(NTAPI*)(DWORD64))GetProcAddress(
+        GetModuleHandleW(L"ntdll.dll"), "RtlIsEcCode");
+#endif
+
     return threadscan_memory_initialize();
 }
 

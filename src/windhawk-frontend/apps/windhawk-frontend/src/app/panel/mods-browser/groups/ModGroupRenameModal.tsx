@@ -1,8 +1,9 @@
+import { FocusOnMount } from '@app/components/FocusOnMount';
 import { InputWithContextMenu } from '@app/components/InputWithContextMenu';
 import useModalClose from '@app/panel/shared/useModalClose';
 import { testIdProps } from '@app/utils';
 import { Button, type InputRef, Modal, Typography } from 'antd';
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import styled from 'styled-components';
 import { groupNameTaken, type ModGroup } from './modGroups';
@@ -36,14 +37,6 @@ export function ModGroupRenameModal({
   const { open, close, afterClose } = useModalClose(onClose);
   const [name, setName] = useState(group.name);
   const nameRef = useRef<InputRef>(null);
-
-  // The dialog is one field, so the field is where it opens, with the name it
-  // already holds selected: a rename is usually a replacement, and the one that
-  // is not still has the caret in the text. Told rather than left to autoFocus,
-  // which the dialog puts focus over on the way in.
-  useEffect(() => {
-    nameRef.current?.focus({ cursor: 'all' });
-  }, []);
 
   const trimmedName = name.trim();
   const nameTaken =
@@ -92,6 +85,10 @@ export function ModGroupRenameModal({
         onChange={(e) => setName(e.target.value)}
         onPressEnter={handleRename}
       />
+      {/* The dialog is one field, so the field is where it opens, with the name
+          it already holds selected: a rename is usually a replacement, and the
+          one that is not still has the caret in the text. */}
+      <FocusOnMount field={nameRef} cursor="all" />
       <NameError>
         {nameTaken && (
           <Typography.Text type="danger" data-testid="mod-group-name-taken">

@@ -8,14 +8,20 @@
 // The UI has a handful of located Win32 touchpoints (the DBWIN log capture, the
 // detect mutex + fatal-startup box, the theme read + native-frame theming, the
 // startup splash window, the WebView2 environment probe behind a fatal window
-// failure, the clipboard-history rewrite, and the runtime broker's elevation
-// ladder and process-lifetime objects), so the crate can no longer
+// failure, the clipboard-history rewrite, the runtime broker's elevation ladder
+// and process-lifetime objects, the C entry points of the extension channel
+// and the WebView2 calls that run its scripts, the file and folder pickers, the
+// font enumeration, the editor's Windows directory and machine `PATH` reads, the
+// local time an export archive is named by, and the run-at-startup shortcut,
+// with the COM apartment it and the pickers enter), so the crate cannot
 // `forbid(unsafe_code)`. Instead it follows the `windows/` adapter convention:
 // deny unsafe ops outside an `unsafe` block and require a multi-line
 // `// SAFETY:` note on every block. Unsafe stays confined to
 // `logwindow/capture.rs`, `lifecycle/diagnostics.rs`, `lifecycle/window.rs`,
-// `shell.rs`, `clipboard.rs`, `splash/`, `broker/launch.rs`, and
-// `broker/serve.rs`; the rest of the crate is safe.
+// `shell.rs`, `clipboard.rs`, `splash/`, `broker/launch.rs`, `broker/serve.rs`,
+// `extension/exports.rs`, `extension/page.rs`, `file_dialog.rs`, `fonts.rs`,
+// `editor/workspace.rs`, `commands/userdata.rs`, `startup.rs`, and `com.rs`; the
+// rest of the crate is safe.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
@@ -27,6 +33,7 @@ pub mod broker;
 // The clipboard-history shim: rewrites the webview's copies under the main
 // window's ownership, which is what gets them into Win+V (see the module docs).
 mod clipboard;
+mod com;
 mod commands;
 // The `windhawk://` URL scheme: the link a launch carries, parsed out of the
 // argv and handed to the page over the two paths `run` wires (see the module docs).
@@ -36,6 +43,9 @@ mod deeplink;
 // through. Exposed as public API so the handler orchestration tests build the
 // in-process host operations over a recording launch seam.
 pub mod editor;
+// Scripts mods in this process run in the main window, each with a message
+// channel back to its mod (see the module docs).
+mod extension;
 mod file_dialog;
 mod fonts;
 mod ipc;
@@ -45,6 +55,8 @@ mod pump;
 mod shape;
 mod shell;
 mod splash;
+// The run-at-startup shortcut a portable copy can put in the Startup folder.
+mod startup;
 mod theme;
 // The user stylesheet: a windhawk.css beside the executable, applied over the
 // front-end's own styles (see the module docs).
@@ -81,6 +93,7 @@ pub use logwindow::{LogController, NoopLogController};
 pub use pump::ops::FIRST_GENERATION;
 pub use pump::profile_watch::refresh_installed_mods_details;
 pub use shell::ThemeSetting;
+pub use startup::{InPlace, StartupShortcut};
 pub use theme::{NativeThemeControl, NoopThemeControl};
 
 /// The environment variable that adds browser arguments to the main window's
@@ -337,9 +350,9 @@ pub fn run() {
             let theme_dark = theme_setting.resolved_dark();
 
             // Build the main window in Rust (not tauri.conf.json) so the theme
-            // background color, the theme + scrollbar + splash + banner (+ deep
-            // link, on a launch that carries one, and the user stylesheet, where
-            // there is one) initialization scripts, and the external-link
+            // background color, the theme + scrollbar + splash + banner + extension
+            // (+ deep link, on a launch that carries one, and the user stylesheet,
+            // where there is one) initialization scripts, and the external-link
             // navigation handler attach. The background color is the
             // system theme's so the first frame
             // matches it instead of flashing white before the document paints. The
@@ -454,6 +467,7 @@ pub fn run() {
                 // the webview on screen, and what retires the splash once it
                 // has drawn there.
                 .initialization_script(splash::ready_init_script())
+                .initialization_script(extension::bridge_init_script())
                 .on_navigation(move |url| shell::handle_navigation(&nav_handle, url))
                 // The sibling hook: WebView2 raises a new-window request - not a
                 // navigation - for `<a target="_blank">` and `window.open`, so
@@ -484,6 +498,9 @@ pub fn run() {
             let extra_browser_args = std::env::var(WEBVIEW_BROWSER_ARGS_VAR).ok();
             let builder = builder
                 .additional_browser_args(&webview_browser_args(extra_browser_args.as_deref()));
+
+            // Before the page can ask for the extensions.
+            extension::start(app.handle());
 
             let main_window = match builder.build() {
                 Ok(window) => window,
@@ -544,7 +561,8 @@ pub fn run() {
             // Trim the WebView2 context menu to the items this app wants:
             // back/forward and the input context menu
             // (cut/copy/paste/undo/redo/select all), dropping the rest -
-            // reload, save as, print, share, web select, inspect, ...
+            // reload, save as, print, share, web select, inspect, ... - and add
+            // the check boxes the page offers for what was right-clicked.
             shell::customize_context_menu(&main_window);
 
             // Answer the webview's own clipboard permission requests for the app's
@@ -689,6 +707,7 @@ pub fn run() {
                 dev_tools_installed,
                 theme_control,
                 Arc::new(file_dialog::Win32FileDialog),
+                Arc::new(startup::ShellStartupShortcut),
             );
 
             // The handlers run on `wh_ipc`'s blocking workers and reach the context
@@ -758,7 +777,9 @@ pub fn run() {
             broker::wh_broker_state,
             broker::wh_broker_retry,
             splash::wh_splash_ready,
-            splash::wh_splash_presented
+            splash::wh_splash_presented,
+            extension::wh_extension_attach,
+            extension::wh_extension_post
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Windhawk UI");
@@ -963,7 +984,7 @@ mod tests {
     /// The wry release whose defaults the mirrored half of
     /// [`DEFAULT_WEBVIEW_BROWSER_ARGS`] was copied from. Moving it is a claim that
     /// the copy was read against that release, so bump it only with the re-read.
-    const REVIEWED_WRY_VERSION: &str = "0.57.0";
+    const REVIEWED_WRY_VERSION: &str = "0.57.1";
 
     /// The `wry` version the workspace lockfile resolves to, or `None` if the
     /// lockfile has no such package.

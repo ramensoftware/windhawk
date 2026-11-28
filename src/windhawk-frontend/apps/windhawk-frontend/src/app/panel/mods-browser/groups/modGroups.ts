@@ -282,6 +282,31 @@ export function swapGroups(
   return next;
 }
 
+/**
+ * Two mods' places exchanged: every group naming one names the other there
+ * instead. A mod in no group leaves the other in none.
+ */
+export function swapGroupMembers(
+  groups: ModGroup[],
+  modId: string,
+  otherModId: string
+): ModGroup[] {
+  return groups.map((group) =>
+    group.modIds.includes(modId) || group.modIds.includes(otherModId)
+      ? {
+          ...group,
+          modIds: group.modIds.map((member) =>
+            member === modId
+              ? otherModId
+              : member === otherModId
+                ? modId
+                : member
+          ),
+        }
+      : group
+  );
+}
+
 export function setGroupCollapsed(
   groups: ModGroup[],
   groupId: string,

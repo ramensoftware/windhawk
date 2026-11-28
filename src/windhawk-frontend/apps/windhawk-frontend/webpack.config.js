@@ -166,6 +166,23 @@ module.exports = async () => {
     },
   ];
 
+  // Builds other than a release one cache to disk (node_modules/.cache/webpack),
+  // which takes a dev server's start from about 19s to 7s. NxAppWebpackPlugin's
+  // apply() sets the cache from options of its own, so it is set again here,
+  // before webpack reads it. A cache serves one build mode and configuration,
+  // as the constants defined for each differ.
+  if (configuration !== 'production') {
+    plugins.push({
+      apply(compiler) {
+        compiler.options.cache = {
+          type: 'filesystem',
+          name: `${buildMode}-${configuration}`,
+          buildDependencies: { config: [__filename] },
+        };
+      },
+    });
+  }
+
   if (isApp) {
     // Configure Monaco to only include YAML language support.
     plugins.push(

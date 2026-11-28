@@ -1,27 +1,34 @@
 //! `mod install` / `mod update` / `mod compile`: the compile-bearing async
 //! pipeline, plus the shared source-fetch, id-reconcile, and install helpers.
+//!
+//! An external mod (`external@<id>`) is installed from the source the core
+//! fetched and verified, always compiled locally. It and the catalog mod of the
+//! same id are one family, of which one member is installed at a time: an
+//! install of one replaces the other only with `--replace`, and `mod update`
+//! of an external mod takes the catalog's offer, which can be that switch.
 
 use std::io::{self, Write};
 
 use serde_json::{Value, json};
 use windhawk_core_protocol::{
-    CompileInstalledModParams, CompileInstalledModResult, FetchRepoModSourceParams,
-    InstallModParams, InstallModResult, ModConfig, ModMetadata, OperationEvent,
+    CompileInstalledModParams, CompileInstalledModResult, ExternalOffer, FetchCatalogParams,
+    FetchRepoModSourceParams, GetInstalledModDetailsParams, InstallModParams, InstallModResult,
+    InstalledModListEntry, ModConfig, ModIdParams, ModMetadata, OperationEvent,
+    SyncCatalogToProfileRequest,
 };
 
 use crate::Environment;
 use crate::args::{ModInstallArgs, ModUpdateArgs};
 use crate::commands::parse::{parse_mod_source, require_metadata};
-use crate::commands::{app_settings, language};
+use crate::commands::{
+    app_settings, bare_id, family_member, is_external_id, is_local_id, language,
+};
 use crate::error::{CliError, arch_label};
 use crate::logger::Logger;
 use crate::output::CommandResult;
 
 /// Normalize a mod source for storage: drop a leading UTF-8 BOM, then
-/// normalize all line endings to CRLF (the TS `/\r\n|\r|\n/g -> '\r\n'`). Repo
-/// fetches arrive normalized and BOM-free; `--file`/stdin sources do not, so
-/// the source written to disk stays consistent with the GUI install. The
-/// parser tolerates a BOM, but nothing downstream benefits from storing one.
+/// normalize all line endings to CRLF (the TS `/\r\n|\r|\n/g -> '\r\n'`).
 /// Idempotent and pure.
 fn normalize_source(source: &str) -> String {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
@@ -143,12 +150,14 @@ fn resolve_pch_folder(folder: &str) -> Result<String, CliError> {
 }
 
 /// Fetch a mod's source from the repository (network, async; no progress
-/// events). Emits a stderr status line unless `--quiet`. 404 -> exit 5; other
+/// events). Emits a stderr status line unless `--quiet`. 404, or an external
+/// mod whose catalog lists a revision other than `revision` -> exit 5; other
 /// network failures -> exit 6.
 fn fetch_repo_source(
     env: &Environment,
     mod_id: &str,
     version: Option<&str>,
+    revision: Option<&str>,
 ) -> Result<String, CliError> {
     let suffix = version.map(|v| format!(" version {v}")).unwrap_or_default();
     env.logger
@@ -158,18 +167,18 @@ fn fetch_repo_source(
         &FetchRepoModSourceParams {
             mod_id: mod_id.to_owned(),
             version: version.map(str::to_owned),
+            revision: revision.map(str::to_owned),
         },
         |_| {},
     )?;
     Ok(source)
 }
 
-/// Normalize line endings, parse, and reconcile the source's id. Returns the
-/// normalized source (writable to disk) plus the resolved id and parsed
-/// metadata.
+/// Parse the source and reconcile its id. Returns the source, unchanged, plus
+/// the resolved id and parsed metadata.
 struct Reconciled {
     mod_id: String,
-    normalized_source: String,
+    source: String,
     metadata: ModMetadata,
 }
 
@@ -178,14 +187,13 @@ struct Reconciled {
 /// the core's install.
 fn extract_and_reconcile(
     env: &Environment,
-    source: &str,
+    source: String,
     origin: &str,
     id_arg: Option<&str>,
     language: &str,
     strict: bool,
 ) -> Result<Reconciled, CliError> {
-    let normalized_source = normalize_source(source);
-    let parsed = parse_mod_source(env, &normalized_source, language, strict)?;
+    let parsed = parse_mod_source(env, &source, language, strict)?;
     // Metadata parsing validates the source; a malformed source being installed
     // is a usage error (exit 2), not an internal one. The `origin` names which
     // source failed - the parse message alone says only that some source did.
@@ -198,7 +206,7 @@ fn extract_and_reconcile(
     let mod_id = reconcile_id(&metadata, origin, id_arg)?;
     Ok(Reconciled {
         mod_id,
-        normalized_source,
+        source,
         metadata,
     })
 }
@@ -214,6 +222,8 @@ struct InstallOpts {
     /// The validated absolute `--pch-folder`, or `None` for a compile with no
     /// precompiled header.
     pch_folder: Option<String>,
+    /// The other member of the mod's family the install takes the place of.
+    replaces: Option<String>,
 }
 
 struct PipelineResult {
@@ -242,7 +252,9 @@ fn run_install_pipeline(
     let mod_version = metadata.version.clone().unwrap_or_default();
     let architecture = metadata.architecture.clone().unwrap_or_default();
 
-    let compile_locally = opts.always_compile_locally || opts.force_local_compile;
+    // No repository builds an external mod.
+    let compile_locally =
+        opts.always_compile_locally || opts.force_local_compile || is_external_id(mod_id);
 
     let params = InstallModParams {
         storage_id: mod_id.to_owned(),
@@ -255,9 +267,9 @@ fn run_install_pipeline(
         logging_enabled: None,
         compile_locally,
         // local@ mods (file installs) stay out of the user profile.
-        track_in_profile: !mod_id.starts_with("local@"),
+        track_in_profile: !is_local_id(mod_id),
         pch_folder: opts.pch_folder,
-        rename_from_storage_id: None,
+        rename_from_storage_id: opts.replaces,
     };
 
     let logger = env.logger;
@@ -334,6 +346,23 @@ pub(super) fn install(
     if !file_mode && args.strict {
         return Err(CliError::usage("mod install: --strict requires --file"));
     }
+    if file_mode && args.replace {
+        return Err(CliError::usage(
+            "mod install: --replace is not valid with --file",
+        ));
+    }
+    if file_mode && args.id.as_deref().is_some_and(is_external_id) {
+        return Err(CliError::usage(
+            "mod install: an external@ id is not valid with --file, which installs a local mod \
+             (local@<id>)",
+        ));
+    }
+    if args.id.as_deref().is_some_and(is_external_id) && args.version.is_some() {
+        return Err(CliError::usage(
+            "mod install: [version] is not valid for an external mod, which has revisions \
+             rather than versions",
+        ));
+    }
     // Before any file read, stdin drain, or network fetch, so a bad folder fails
     // without side effects.
     let pch_folder = args
@@ -344,10 +373,21 @@ pub(super) fn install(
 
     // Safe: validated above that a non-file install has an id.
     let repo_id = args.id.as_deref().unwrap_or_default();
-    let (raw_source, origin) = match &args.file {
-        Some(file) => (read_file_or_stdin(file)?, file_origin(file)),
+    let replaces = if file_mode {
+        None
+    } else {
+        replaced_family_member(env, repo_id, args.replace)?
+    };
+    // Only a --file source is normalized. A fetched one arrives in the form the
+    // core stores and is installed byte for byte: an external mod's revision is
+    // the hash of those bytes, BOM included.
+    let (source, origin) = match &args.file {
+        Some(file) => (
+            normalize_source(&read_file_or_stdin(file)?),
+            file_origin(file),
+        ),
         None => (
-            fetch_repo_source(env, repo_id, args.version.as_deref())?,
+            fetch_repo_source(env, repo_id, args.version.as_deref(), None)?,
             format!("repository mod '{repo_id}'"),
         ),
     };
@@ -355,25 +395,27 @@ pub(super) fn install(
     let settings = app_settings(env)?;
     let reconciled = extract_and_reconcile(
         env,
-        &raw_source,
+        source,
         &origin,
-        args.id.as_deref(),
+        args.id.as_deref().map(bare_id),
         &language(&settings),
         args.strict,
     )?;
 
     // A --file install is a locally-authored mod: stored under `local@<id>`,
-    // always compiled locally, and kept out of the user profile.
+    // always compiled locally, and kept out of the user profile. A repository
+    // install is stored under the id it was asked for, which the source's
+    // `@id` matches once bare.
     let install_id = if file_mode {
         format!("local@{}", reconciled.mod_id)
     } else {
-        reconciled.mod_id.clone()
+        repo_id.to_owned()
     };
 
     let result = run_install_pipeline(
         env,
         &install_id,
-        &reconciled.normalized_source,
+        &reconciled.source,
         &reconciled.metadata,
         InstallOpts {
             disabled: args.disabled,
@@ -382,6 +424,7 @@ pub(super) fn install(
             force_local_compile: file_mode || args.no_precompiled,
             always_compile_locally: settings.always_compile_mods_locally,
             pch_folder,
+            replaces,
         },
     )?;
 
@@ -397,18 +440,75 @@ pub(super) fn install(
     }))
 }
 
+/// The installed member of `id`'s family that an install of `id` replaces: the
+/// other one, when `--replace` asks for it. Installing beside it is refused,
+/// since both would load and hook the same functions; `--replace` with nothing
+/// to replace is a usage error too, and so is one with `id` installed as well,
+/// which leaves the other no free id to move to. Installing `id` with both
+/// installed is a reinstall, which adds no second copy.
+fn replaced_family_member(
+    env: &Environment,
+    id: &str,
+    replace: bool,
+) -> Result<Option<String>, CliError> {
+    let Some(other) = family_member(id) else {
+        return if replace {
+            Err(CliError::usage(format!(
+                "mod install: --replace: '{id}' has no catalog mod or submission to replace"
+            )))
+        } else {
+            Ok(None)
+        };
+    };
+    // Installed as the core's commit counts it: a config. A source alone is a
+    // leftover, which the install replaces.
+    let installed = |mod_id: &str| -> Result<bool, CliError> {
+        let config: Option<ModConfig> = env.core.invoke_as(
+            "getModConfig",
+            &ModIdParams {
+                mod_id: mod_id.to_owned(),
+            },
+        )?;
+        Ok(config.is_some())
+    };
+    if !installed(&other)? {
+        return if replace {
+            Err(CliError::usage(format!(
+                "mod install: --replace: '{other}' is not installed"
+            )))
+        } else {
+            Ok(None)
+        };
+    }
+    match (installed(id)?, replace) {
+        (false, true) => Ok(Some(other)),
+        (false, false) => Err(CliError::usage(format!(
+            "mod install: '{other}' is installed, and the two would run at once; pass --replace \
+             to install '{id}' in its place, keeping its configuration, settings and stored files"
+        ))),
+        (true, true) => Err(CliError::usage(format!(
+            "mod install: --replace: '{id}' and '{other}' are both installed; remove one of them \
+             first, or reinstall '{id}' without --replace"
+        ))),
+        (true, false) => Ok(None),
+    }
+}
+
 pub(super) fn update(
     env: &Environment,
     args: ModUpdateArgs,
 ) -> Result<Box<dyn CommandResult>, CliError> {
+    if is_external_id(&args.id) {
+        return update_external(env, args);
+    }
     let current_config = super::require_config(env, &args.id)?;
     let previous_version = current_config.version.clone();
 
-    let raw_source = fetch_repo_source(env, &args.id, None)?;
+    let source = fetch_repo_source(env, &args.id, None, None)?;
     let settings = app_settings(env)?;
     let reconciled = extract_and_reconcile(
         env,
-        &raw_source,
+        source,
         &format!("repository mod '{}'", args.id),
         Some(&args.id),
         &language(&settings),
@@ -428,6 +528,7 @@ pub(super) fn update(
             compiled_locally: false,
             up_to_date: true,
             previous_version,
+            replaced: None,
             // No compile ran on the up-to-date fast path.
             warnings: String::new(),
         }));
@@ -436,7 +537,7 @@ pub(super) fn update(
     let result = run_install_pipeline(
         env,
         &reconciled.mod_id,
-        &reconciled.normalized_source,
+        &reconciled.source,
         &reconciled.metadata,
         InstallOpts {
             // Preserve the current disabled state unless --disabled is passed.
@@ -445,6 +546,7 @@ pub(super) fn update(
             always_compile_locally: settings.always_compile_mods_locally,
             // A repo update has no local folder to cache a header in.
             pch_folder: None,
+            replaces: None,
         },
     )?;
 
@@ -457,6 +559,103 @@ pub(super) fn update(
         compiled_locally: result.compiled_locally,
         up_to_date: false,
         previous_version,
+        replaced: None,
+        warnings: result.warnings,
+    }))
+}
+
+/// `mod update external@<id>`: take the offer the catalog sync makes, which it
+/// is asked for afresh, since only the sync applies the author rule and the
+/// flags. A `revision` offer reinstalls the submission at the offered revision,
+/// or fails if the catalog has moved off it; a `catalog` offer installs the
+/// catalog mod in its place. With no offer, the mod is up to date.
+fn update_external(
+    env: &Environment,
+    args: ModUpdateArgs,
+) -> Result<Box<dyn CommandResult>, CliError> {
+    let current_config = super::require_config(env, &args.id)?;
+    let previous_version = current_config.version.clone();
+    let settings = app_settings(env)?;
+    let catalog = env.core.invoke_async(
+        "fetchCatalog",
+        &FetchCatalogParams {
+            language: language(&settings),
+            external: Some(true),
+        },
+        |_| {},
+    )?;
+    env.core.invoke(
+        "syncCatalogToProfile",
+        &SyncCatalogToProfileRequest { catalog },
+    )?;
+    let entry: InstalledModListEntry = env.core.invoke_as(
+        "getInstalledModDetails",
+        &GetInstalledModDetailsParams {
+            mod_id: args.id.clone(),
+            language: language(&settings),
+            check_for_updates: true,
+        },
+    )?;
+
+    let (target, replaced, revision) = match &entry.external_offer {
+        Some(ExternalOffer::Revision { sha256, .. })
+            if entry.source_sha256.as_ref() != Some(sha256) =>
+        {
+            (args.id.clone(), None, Some(sha256.as_str()))
+        }
+        Some(ExternalOffer::Catalog { .. }) => {
+            (bare_id(&args.id).to_owned(), Some(args.id.clone()), None)
+        }
+        _ => {
+            let metadata = entry.metadata.unwrap_or_default();
+            return Ok(Box::new(ModUpdateResult {
+                id: args.id,
+                version: metadata.version.clone().unwrap_or_default(),
+                metadata,
+                config: current_config,
+                architectures: Vec::new(),
+                compiled_locally: false,
+                up_to_date: true,
+                previous_version,
+                replaced: None,
+                warnings: String::new(),
+            }));
+        }
+    };
+
+    let source = fetch_repo_source(env, &target, None, revision)?;
+    let reconciled = extract_and_reconcile(
+        env,
+        source,
+        &format!("repository mod '{target}'"),
+        Some(bare_id(&target)),
+        &language(&settings),
+        false,
+    )?;
+    let result = run_install_pipeline(
+        env,
+        &target,
+        &reconciled.source,
+        &reconciled.metadata,
+        InstallOpts {
+            disabled: args.disabled,
+            force_local_compile: args.no_precompiled,
+            always_compile_locally: settings.always_compile_mods_locally,
+            pch_folder: None,
+            replaces: replaced.clone(),
+        },
+    )?;
+
+    Ok(Box::new(ModUpdateResult {
+        id: target,
+        version: result.mod_version,
+        metadata: reconciled.metadata,
+        config: result.config,
+        architectures: result.architecture,
+        compiled_locally: result.compiled_locally,
+        up_to_date: false,
+        previous_version,
+        replaced,
         warnings: result.warnings,
     }))
 }
@@ -474,9 +673,9 @@ pub(super) fn compile(env: &Environment, id: &str) -> Result<Box<dyn CommandResu
         CliError::usage(format!("Failed to parse metadata from {origin}: {message}"))
     })?;
     let source_mod_id = require_source_id(&metadata, &origin)?;
-    // Local mods are stored under `local@<id>` but the source declares the bare
-    // `<id>`; strip the prefix before comparing.
-    let expected = id.strip_prefix("local@").unwrap_or(id);
+    // Local and external mods are stored under a prefixed id but the source
+    // declares the bare `<id>`; strip the prefix before comparing.
+    let expected = bare_id(id);
     if source_mod_id != expected {
         return Err(CliError::usage(format!(
             "Mod id mismatch: source declares '{source_mod_id}', config has '{id}'."
@@ -604,6 +803,8 @@ struct ModUpdateResult {
     compiled_locally: bool,
     up_to_date: bool,
     previous_version: String,
+    /// The external mod the update installed the catalog mod `id` in place of.
+    replaced: Option<String>,
     /// Clang warnings from a successful local recompile; empty on a download or
     /// the up-to-date fast path. See [`ModInstallResult::warnings`].
     warnings: String,
@@ -621,6 +822,9 @@ impl CommandResult for ModUpdateResult {
             "upToDate": self.up_to_date,
             "previousVersion": self.previous_version,
         });
+        if let Some(replaced) = &self.replaced {
+            data["replacedId"] = json!(replaced);
+        }
         insert_warnings(&mut data, &self.warnings);
         data
     }
@@ -634,11 +838,18 @@ impl CommandResult for ModUpdateResult {
                 self.id, self.version
             );
         }
-        writeln!(
-            out,
-            "Updated: {} {} -> {}{marker}",
-            self.id, self.previous_version, self.version
-        )?;
+        match &self.replaced {
+            Some(replaced) => writeln!(
+                out,
+                "Updated: {replaced} -> {} {} (catalog){marker}",
+                self.id, self.version
+            )?,
+            None => writeln!(
+                out,
+                "Updated: {} {} -> {}{marker}",
+                self.id, self.previous_version, self.version
+            )?,
+        }
         write_install_trailer(out, self.compiled_locally, &self.architectures)
     }
 }
@@ -850,6 +1061,7 @@ mod render_tests {
             compiled_locally: false,
             up_to_date: true,
             previous_version: "1.2.3".to_owned(),
+            replaced: None,
             warnings: String::new(),
         };
         assert_eq!(render_text(&up_to_date), "Already up to date: m 1.2.3\n");
@@ -864,6 +1076,7 @@ mod render_tests {
             compiled_locally: true,
             up_to_date: false,
             previous_version: "1.2.3".to_owned(),
+            replaced: None,
             warnings: String::new(),
         };
         assert_eq!(
@@ -892,6 +1105,27 @@ mod render_tests {
              Method:       compiled locally\n\
              Architectures: x86-64\n"
         );
+
+        // The switch to the catalog mod names the submission it replaced.
+        let switched = ModUpdateResult {
+            id: "m".to_owned(),
+            version: "2.0.0".to_owned(),
+            metadata: happy_metadata(),
+            config: config(false),
+            architectures: vec!["x86-64".to_owned()],
+            compiled_locally: false,
+            up_to_date: false,
+            previous_version: "1.2.3".to_owned(),
+            replaced: Some("external@m".to_owned()),
+            warnings: String::new(),
+        };
+        assert_eq!(
+            render_text(&switched),
+            "Updated: external@m -> m 2.0.0 (catalog)\n\
+             Method:       downloaded precompiled\n\
+             Architectures: x86-64\n"
+        );
+        assert_eq!(switched.json_data()["replacedId"], json!("external@m"));
     }
 
     #[test]

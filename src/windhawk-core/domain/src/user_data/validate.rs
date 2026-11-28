@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use super::{ArchiveError, ArchiveMod, FORMAT_TAG, UserDataArchive};
-use crate::mod_id::{ModId, Version};
+use crate::mod_id::{ModId, ModKind, Version};
 use crate::settings::is_valid_flat_key;
 
 /// A sanity cap on the mod count, rejecting a corrupt or hostile archive up
@@ -66,7 +66,9 @@ pub fn validate_mod(m: &ArchiveMod) -> Result<(), ArchiveError> {
     if m.mod_id.is_empty() {
         return Err(ArchiveError::new("a mod entry has an empty modId"));
     }
-    let is_local = ModId::str_is_local(&m.mod_id);
+    // A local or external mod's source is embedded: it exists nowhere else,
+    // or not reliably.
+    let source_embedded = ModId::str_kind(&m.mod_id) != ModKind::Repository;
     // Once installed, the id names a source file, a storage directory, a config
     // key, and a profile entry, so an archive's id must obey the same charset a
     // source's `@id` does. Without this an id bearing `\`, `/`, `:`, or `..`
@@ -88,19 +90,25 @@ pub fn validate_mod(m: &ArchiveMod) -> Result<(), ArchiveError> {
     // interpolated verbatim into the repository URL, which sanitizes nothing, so
     // a version carrying `/`, `%`, `?`, or `#` would steer that fetch to a path
     // of the archive's choosing rather than the mod's published source. A local
-    // mod's version is never fetched by (its source is embedded) and is
-    // author-chosen free text, so it stays unconstrained.
-    if !is_local && !Version::str_is_valid(&m.version) {
+    // or external mod's version is never fetched by (its source is embedded)
+    // and is author-chosen free text, so it stays unconstrained.
+    if !source_embedded && !Version::str_is_valid(&m.version) {
         return Err(ArchiveError::new(format!(
             "mod {:?}: version must only contain the characters 0-9, a-z, A-Z, and . - _ +",
             m.mod_id
         )));
     }
-    // A local mod's source lives nowhere but the archive, so it must be present
-    // and non-empty. A repository mod may omit it (the reference-only default).
-    if is_local && m.source.as_deref().unwrap_or("").is_empty() {
+    // A local or external mod's source is the archive's to carry, so it must
+    // be present and non-empty. A repository mod may omit it (the
+    // reference-only default).
+    if source_embedded && m.source.as_deref().unwrap_or("").is_empty() {
+        let kind = if ModId::str_is_local(&m.mod_id) {
+            "local"
+        } else {
+            "external"
+        };
         return Err(ArchiveError::new(format!(
-            "local mod {:?} is missing its embedded source",
+            "{kind} mod {:?} is missing its embedded source",
             m.mod_id
         )));
     }
@@ -329,6 +337,37 @@ mod tests {
         m.source = Some(String::new());
         a.mods = vec![m];
         assert!(validate(&a).is_err());
+    }
+
+    #[test]
+    fn an_external_mod_is_held_to_a_local_mods_rules() {
+        let external = ArchiveMod {
+            mod_id: "external@my-mod".to_owned(),
+            version: "1.0 (submitted)".to_owned(),
+            ..local_mod()
+        };
+        let mut a = valid();
+        a.mods = vec![external.clone()];
+        assert!(validate(&a).is_ok());
+
+        a.mods = vec![ArchiveMod {
+            source: None,
+            ..external.clone()
+        }];
+        let err = validate(&a).unwrap_err().to_string();
+        assert!(
+            err.contains("external mod \"external@my-mod\" is missing its embedded source"),
+            "{err}"
+        );
+
+        for id in ["external@", "external@local@my-mod", "external@..\\evil"] {
+            a.mods = vec![ArchiveMod {
+                mod_id: id.to_owned(),
+                ..external.clone()
+            }];
+            let err = validate(&a).unwrap_err().to_string();
+            assert!(err.contains("modId must only contain"), "{id}: {err}");
+        }
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub struct ManifestMod {
     /// Whether `mod_id` is a `local@` id, resolved here so a front-end need not
     /// re-implement the prefix rule to label the row.
     pub is_local: bool,
+    /// Whether `mod_id` is an `external@` id, resolved for the same reason.
+    pub is_external: bool,
     pub version: String,
     pub name: Option<String>,
     /// Whether the archive embeds this mod's source. `false` marks a
@@ -44,6 +46,7 @@ fn manifest_mod(m: &ArchiveMod) -> ManifestMod {
     ManifestMod {
         mod_id: m.mod_id.clone(),
         is_local: ModId::str_is_local(&m.mod_id),
+        is_external: ModId::str_is_external(&m.mod_id),
         version: m.version.clone(),
         name: m.name.clone(),
         has_source: m.source.is_some(),
@@ -92,6 +95,7 @@ mod tests {
                 ManifestMod {
                     mod_id: "taskbar-clock".to_owned(),
                     is_local: false,
+                    is_external: false,
                     version: "1.2.0".to_owned(),
                     name: Some("Taskbar Clock".to_owned()),
                     has_source: false,
@@ -101,6 +105,7 @@ mod tests {
                 ManifestMod {
                     mod_id: "local@my-mod".to_owned(),
                     is_local: true,
+                    is_external: false,
                     version: "0.1".to_owned(),
                     name: None,
                     has_source: true,

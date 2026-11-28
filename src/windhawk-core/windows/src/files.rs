@@ -1,8 +1,9 @@
 //! The `Files` port adapter: a thin wrapper over `std::fs`, with atomic replace
 //! through `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`)
 //! so external readers never observe a half-written file (the user profile).
-//! Read/list/exists/mtime are plain std calls; the atomic rename and the private
-//! temp directory's security descriptor are what need Win32.
+//! Read/list/exists/mtime are plain std calls; the atomic rename, the
+//! no-replace directory move, and the private temp directory's security
+//! descriptor are what need Win32.
 
 use std::io;
 use std::io::Write;
@@ -347,6 +348,23 @@ impl Files for WindowsFiles {
             }
             error
         })
+    }
+
+    fn rename_dir(&self, from: &Path, to: &Path) -> Result<(), FileError> {
+        let from_w = path_to_wide(from);
+        let to_w = path_to_wide(to);
+        // SAFETY: both buffers are NUL-terminated. No flag: an existing target
+        // is refused, and a move that would cross volumes fails rather than
+        // falling back to a copy.
+        if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) } != 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        let mut error = map_err("rename_dir", from, &e);
+        if has_code(&e, ERROR_ACCESS_DENIED) && !forbids_delete_within(from) {
+            error.kind = FileErrorKind::InUse;
+        }
+        Err(error)
     }
 
     fn create_dirs(&self, path: &Path) -> Result<(), FileError> {

@@ -1,0 +1,33 @@
+{
+  "command": "getRepositoryMods",
+  "type": "reply",
+  "data": {
+    "mods": {
+      "accent-color-sync": {
+        "repository": {
+          "metadata": {
+            "name": "Accent Color Sync",
+            "version": "1.3",
+            "author": "Author"
+          },
+          "details": {
+            "users": 1169,
+            "rating": 9,
+            "ratingBreakdown": [
+              0,
+              0,
+              1,
+              2,
+              30
+            ],
+            "defaultSorting": 1169,
+            "published": 1700000000000,
+            "updated": 1710000000000
+          },
+          "featured": true
+        }
+      }
+    },
+    "externalCatalogError": "Repository external catalog fetch failed: 404"
+  }
+}

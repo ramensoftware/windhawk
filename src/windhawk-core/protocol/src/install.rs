@@ -45,9 +45,13 @@ pub struct InstallModParams {
     /// without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pch_folder: Option<String>,
-    /// Editor compile only: when the mod id was renamed in the source, the
-    /// previous storage id whose config is moved to `storageId` and whose
-    /// source file is deleted.
+    /// The previous storage id whose config and source are moved to
+    /// `storageId`, and its writable data with them, best effort. Two uses:
+    /// the editor's compile of a mod whose id was renamed in the source, and
+    /// the switch within a family (`x` and `external@x`), which also removes
+    /// the moved `Nuked` and deletes the old id's profile entry. Refused when
+    /// `storageId` is installed. A fresh install of one member of a family
+    /// while the other is installed is refused unless this names that member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename_from_storage_id: Option<String>,
 }

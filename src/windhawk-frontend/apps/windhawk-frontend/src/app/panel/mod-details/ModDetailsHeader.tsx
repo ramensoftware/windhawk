@@ -4,7 +4,8 @@ import LinkifiedText from '@app/components/LinkifiedText';
 import { SplitButton } from '@app/components/SplitButton';
 import {
   getDisplayModId,
-  isLocalModId,
+  isCatalogModId,
+  isExternalModId,
   sanitizeUrl,
   testIdProps,
 } from '@app/utils';
@@ -24,6 +25,7 @@ import React, { Fragment, useContext, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import styled from 'styled-components';
 import { DevModeAction, ModMetadataLine } from '../shared';
+import { ExternalModIcon } from '../shared/ModKindIcon';
 import NukedReason from '../shared/NukedReason';
 import ModReviewsModal from '../shared/reviews/ModReviewsModal';
 import type {
@@ -31,7 +33,7 @@ import type {
   InstalledModAction,
   ModDetailsState,
 } from './modDetailsState';
-import ModPageButtons from './ModPageButtons';
+import ModPageButtons, { OpenInBrowserButton } from './ModPageButtons';
 import UserConfigIcon from './UserConfigIcon';
 import { useOpenInWindhawk } from './useOpenInWindhawk';
 
@@ -87,8 +89,14 @@ const FlaggedTag = styled(Tag)`
   margin: 0;
 `;
 
-// The card's title line does not wrap, and the reason has to be read whole.
-const NukedAlert = styled(Alert)`
+const HeaderExternalIcon = styled(ExternalModIcon)`
+  width: 20px;
+  height: 20px;
+`;
+
+// The card's title line does not wrap, and an alert under it has to be read
+// whole.
+const HeaderAlert = styled(Alert)`
   margin-top: 8px;
   white-space: normal;
   font-weight: normal;
@@ -216,10 +224,17 @@ function VerifiedLabel() {
   );
 }
 
-function ModInstallationDetailsGrid(props: { modMetadata: ModMetadata }) {
+// `external`: the mod waits for review, and its X (Twitter) profile is left out
+// as if it named none - nobody checked that account, and the row would label it
+// verified. The GitHub profile is the submission's author, which the catalog's
+// automation checks.
+function ModInstallationDetailsGrid(props: {
+  modMetadata: ModMetadata;
+  external: boolean;
+}) {
   const { t } = useTranslation();
 
-  const { modMetadata } = props;
+  const { modMetadata, external } = props;
 
   return (
     <ModInstallationDetails>
@@ -257,7 +272,7 @@ function ModInstallationDetailsGrid(props: { modMetadata: ModMetadata }) {
           </div>
         </>
       )}
-      {modMetadata.twitter && (
+      {modMetadata.twitter && !external && (
         <>
           <FontAwesomeIcon icon={faXTwitter} />
           <div>
@@ -290,6 +305,79 @@ function WithNukedReason(props: {
     </Tooltip>
   ) : (
     props.children
+  );
+}
+
+// The risk an install carries, weighed against who wrote the mod, before the
+// source goes anywhere near the machine. An external mod's is told apart: nobody
+// has reviewed it, and the warning links to its pull request where there is one.
+// `note` says what the install takes the place of.
+function InstallConfirmModal(props: {
+  open: boolean;
+  title: string;
+  okText: string;
+  okDisabled: boolean;
+  note?: string;
+  external: boolean;
+  pullRequest?: string;
+  modMetadata: ModMetadata;
+  testId: string;
+  onOk: () => void;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+
+  return (
+    <Modal
+      title={props.title}
+      open={props.open}
+      centered={true}
+      onOk={props.onOk}
+      onCancel={props.onCancel}
+      okText={props.okText}
+      okButtonProps={{
+        disabled: props.okDisabled,
+        ...testIdProps(`${props.testId}-confirm`),
+      }}
+      cancelText={t('general.actions.cancel')}
+    >
+      <ModInstallationModalContent data-testid={props.testId}>
+        {props.note && <div>{props.note}</div>}
+        {props.external && (
+          <ModInstallationAlert
+            data-testid="install-modal-external-warning"
+            title={<h3>{t('installModal.externalWarningTitle')}</h3>}
+            description={
+              <>
+                {t('installModal.externalWarningDescription')}
+                {props.pullRequest && (
+                  <>
+                    {' '}
+                    <Trans
+                      t={t}
+                      i18nKey="installModal.externalViewSubmission"
+                      components={[<a href={props.pullRequest}>submission</a>]}
+                    />
+                  </>
+                )}
+              </>
+            }
+            type="error"
+            showIcon
+          />
+        )}
+        <ModInstallationAlert
+          title={<h3>{t('installModal.warningTitle')}</h3>}
+          description={t('installModal.warningDescription')}
+          type="warning"
+          showIcon
+        />
+        <ModInstallationDetailsGrid
+          modMetadata={props.modMetadata}
+          external={props.external}
+        />
+      </ModInstallationModalContent>
+    </Modal>
   );
 }
 
@@ -327,6 +415,9 @@ export type ModDetailsHeaderAppProps = {
   // the row of them is space that buys nothing. It says nothing about the tabs,
   // which reach the host on their own.
   headerActions: HeaderActionsAndCallbacks | null;
+  // What the source an action would put on the machine says of the mod, which
+  // the action's confirmation shows.
+  actionMetadata: ModMetadata;
 };
 
 /**
@@ -342,9 +433,14 @@ export type ModDetailsHeaderAppProps = {
 function ModDetailsHeaderActions(props: {
   actions: HeaderActions;
   callbacks: HeaderCallbacks;
-  // The install this confirms names the mod it is putting on the machine.
+  // The install this confirms names the mod it is putting on the machine, and
+  // shows what the source it puts there says of it.
   modName: string;
   modMetadata: ModMetadata;
+  // Whether the mod waits for review, which the install confirmation warns of,
+  // and the pull request it was submitted in, sanitized.
+  external: boolean;
+  pullRequest: string | undefined;
   // Whether the configuration shown, the enabled state included, is the
   // current user's own.
   userConfig: boolean;
@@ -354,8 +450,16 @@ function ModDetailsHeaderActions(props: {
 }) {
   const { t } = useTranslation();
 
-  const { actions, callbacks, modName, modMetadata, userConfig, flagged } =
-    props;
+  const {
+    actions,
+    callbacks,
+    modName,
+    modMetadata,
+    external,
+    pullRequest,
+    userConfig,
+    flagged,
+  } = props;
   const {
     offer: offerAction,
     mod: modAction,
@@ -379,6 +483,12 @@ function ModDetailsHeaderActions(props: {
         : null;
 
   const [isInstallModalOpen, setIsInstallModalOpen] = useState(false);
+  const [isSwitchModalOpen, setIsSwitchModalOpen] = useState(false);
+
+  // An external mod's catalog offer installs another mod in its place, which is
+  // confirmed first.
+  const switchesToCatalog =
+    offerAction?.kind === 'update' && offerAction.external === 'catalog';
 
   // The control each action on the copy on the machine takes. Keyed by the
   // action so the row is drawn in the order the resolver listed them, and so
@@ -423,29 +533,42 @@ function ModDetailsHeaderActions(props: {
     ),
   };
 
-  // The move names itself after the direction it goes in.
-  const updateLabel =
-    offerAction?.kind === 'update' && offerAction.downgrade
+  // The move names itself after the direction it goes in, or after the mod it
+  // puts in this one's place.
+  const updateLabel = switchesToCatalog
+    ? t('modDetails.external.switchToCatalog')
+    : offerAction?.kind === 'update' && offerAction.downgrade
       ? t('mod.downgrade')
       : t('general.actions.update');
 
+  const onUpdate = switchesToCatalog
+    ? () => setIsSwitchModalOpen(true)
+    : callbacks.updateMod;
+
   // What the update action offers besides itself, in the order the menu under it
-  // reads: the version the offer brings, and every version.
+  // reads: the version the offer brings, and every version. An external mod's
+  // offer is of a revision, which no version pin can name - nor can an empty
+  // label, which an external revision can carry.
   const refusableVersion =
     offerAction?.kind === 'update' ? offerAction.refusableVersion : null;
-  const refusalMenuItems = refusableVersion
+  const refusalMenuItems = refusableVersion !== null
     ? [
-        {
-          key: 'disable-for-version',
-          label: t('modDetails.updates.disableForVersion', {
-            version: refusableVersion,
-          }),
-          onClick: () =>
-            callbacks.disableUpdates({
-              kind: 'pinned',
-              version: refusableVersion,
-            }),
-        },
+        ...((offerAction?.kind === 'update' && offerAction.external) ||
+        !refusableVersion
+          ? []
+          : [
+              {
+                key: 'disable-for-version',
+                label: t('modDetails.updates.disableForVersion', {
+                  version: refusableVersion,
+                }),
+                onClick: () =>
+                  callbacks.disableUpdates({
+                    kind: 'pinned',
+                    version: refusableVersion,
+                  }),
+              },
+            ]),
         {
           key: 'disable-all',
           label: t('modDetails.updates.disableAll'),
@@ -453,6 +576,11 @@ function ModDetailsHeaderActions(props: {
         },
       ]
     : [];
+
+  // An install over the other member of the mod's family names it: the
+  // catalog's copy for an external mod, and the reverse.
+  const replacesFamilyMember =
+    modAction?.kind === 'install' && modAction.replacesFamilyMember;
 
   return (
     <>
@@ -474,7 +602,7 @@ function ModDetailsHeaderActions(props: {
                 type="primary"
                 size="small"
                 disabled={!!offerAction.blockedBy}
-                onClick={callbacks.updateMod}
+                onClick={onUpdate}
                 menu={{ items: refusalMenuItems }}
               >
                 {updateLabel}
@@ -484,13 +612,30 @@ function ModDetailsHeaderActions(props: {
                 type="primary"
                 size="small"
                 disabled={!!offerAction.blockedBy}
-                onClick={callbacks.updateMod}
+                onClick={onUpdate}
               >
                 {updateLabel}
               </Button>
             )}
           </CardTitleButtonWrapper>
         </WithNukedReason>
+      )}
+      {switchesToCatalog && (
+        <InstallConfirmModal
+          open={isSwitchModalOpen}
+          title={t('modDetails.external.switchTitle', { mod: modName })}
+          okText={t('modDetails.external.switchOk')}
+          okDisabled={!!offerAction?.blockedBy}
+          note={t('modDetails.external.switchNote')}
+          external={false}
+          modMetadata={modMetadata}
+          testId="switch-modal"
+          onOk={() => {
+            callbacks.updateMod();
+            setIsSwitchModalOpen(false);
+          }}
+          onCancel={() => setIsSwitchModalOpen(false)}
+        />
       )}
       {modAction?.kind === 'install' && (
         <>
@@ -502,39 +647,39 @@ function ModDetailsHeaderActions(props: {
               disabled={!!modAction.blockedBy}
               onClick={() => setIsInstallModalOpen(true)}
             >
-              {t('mod.install')}
+              {!replacesFamilyMember
+                ? t('mod.install')
+                : external
+                  ? t('modDetails.external.replaceCatalog')
+                  : t('modDetails.external.replaceExternal')}
             </Button>
           </WithNukedReason>
-          {/* The risk the install carries, weighed against who wrote the mod,
-              before the source goes anywhere near the machine. */}
-          <Modal
-            title={t('installModal.title', { mod: modName })}
+          <InstallConfirmModal
             open={isInstallModalOpen}
-            centered={true}
+            title={t('installModal.title', { mod: modName })}
+            okText={
+              external
+                ? t('installModal.externalAcceptButton')
+                : t('installModal.acceptButton')
+            }
+            okDisabled={!!modAction.blockedBy}
+            note={
+              !replacesFamilyMember
+                ? undefined
+                : external
+                  ? t('modDetails.external.replaceCatalogNote')
+                  : t('modDetails.external.replaceExternalNote')
+            }
+            external={external}
+            pullRequest={pullRequest}
+            modMetadata={modMetadata}
+            testId="install-modal"
             onOk={() => {
               callbacks.installMod();
               setIsInstallModalOpen(false);
             }}
-            onCancel={() => {
-              setIsInstallModalOpen(false);
-            }}
-            okText={t('installModal.acceptButton')}
-            okButtonProps={{
-              disabled: !!modAction.blockedBy,
-              ...testIdProps('install-modal-confirm'),
-            }}
-            cancelText={t('general.actions.cancel')}
-          >
-            <ModInstallationModalContent data-testid="install-modal">
-              <ModInstallationAlert
-                title={<h3>{t('installModal.warningTitle')}</h3>}
-                description={t('installModal.warningDescription')}
-                type="warning"
-                showIcon
-              />
-              <ModInstallationDetailsGrid modMetadata={modMetadata} />
-            </ModInstallationModalContent>
-          </Modal>
+            onCancel={() => setIsInstallModalOpen(false)}
+          />
         </>
       )}
       {modAction?.kind === 'compile' && (
@@ -637,6 +782,13 @@ function ModDetailsWebsiteActions(props: { modId: string }) {
   );
 }
 
+// Where an external mod was submitted, and, for one on the machine, whether the
+// external catalog no longer lists it.
+export type ExternalModNotice = {
+  pullRequest?: string;
+  unlisted: boolean;
+};
+
 interface Props {
   topNode?: React.ReactNode;
   modId: string;
@@ -648,6 +800,7 @@ interface Props {
   // The reason the catalog entry flags the version an install or update here
   // would bring for.
   flagged?: string | null;
+  external?: ExternalModNotice;
   // Absent where the screen is the whole of what its owner shows, leaving
   // nowhere for the way back to lead.
   goBack?: () => void;
@@ -685,6 +838,9 @@ function ModDetailsHeader(props: Props) {
 
   const displayModName = modMetadata.name || displayModId;
 
+  const isExternal = isExternalModId(modId);
+  const pullRequestUrl = sanitizeUrl(props.external?.pullRequest);
+
   return (
     <ModDetailsHeaderWrapper>
       {goBack && (
@@ -708,6 +864,14 @@ function ModDetailsHeader(props: Props) {
                 >
                   <CardTitleModId>{displayModId}</CardTitleModId>
                 </Tooltip>
+                {isExternal && (
+                  <Tooltip title={t('mod.external')} placement="bottom">
+                    <HeaderExternalIcon
+                      data-testid="mod-details-external-icon"
+                      aria-label={t('mod.external')}
+                    />
+                  </Tooltip>
+                )}
                 {flagged && (
                   <WithNukedReason reason={flagged}>
                     <FlaggedTag color="error" data-testid="mod-details-flagged">
@@ -715,14 +879,22 @@ function ModDetailsHeader(props: Props) {
                     </FlaggedTag>
                   </WithNukedReason>
                 )}
-                {/* A local mod has no page. The website is the page, and
-                    offers it nowhere else. */}
-                {!isLocalModId(modId) && (
+                {/* Only a catalog mod has a page. The website is the page, and
+                    offers it nowhere else. An external mod's pull request is
+                    opened in its stead. */}
+                {isCatalogModId(modId) ? (
                   <ModPageButtons
                     modId={modId}
                     modName={displayModName}
                     openInBrowser={!!appHeaderProps}
                   />
+                ) : (
+                  pullRequestUrl && (
+                    <OpenInBrowserButton
+                      url={pullRequestUrl}
+                      label={t('modDetails.external.viewSubmission')}
+                    />
+                  )
                 )}
               </CardTitleFirstLine>
               <ModMetadataLine
@@ -740,8 +912,16 @@ function ModDetailsHeader(props: Props) {
                   {modMetadata.description}
                 </CardTitleDescription>
               )}
+              {isExternal && props.external?.unlisted && (
+                <HeaderAlert
+                  type="warning"
+                  showIcon
+                  data-testid="mod-details-external-unlisted"
+                  title={t('modDetails.external.unlisted')}
+                />
+              )}
               {nuked && (
-                <NukedAlert
+                <HeaderAlert
                   type="error"
                   showIcon
                   data-testid="mod-details-nuked"
@@ -803,7 +983,9 @@ function ModDetailsHeader(props: Props) {
                     actions={headerActions.actions}
                     callbacks={headerActions.callbacks}
                     modName={displayModName}
-                    modMetadata={modMetadata}
+                    modMetadata={appHeaderProps.actionMetadata}
+                    external={isExternal}
+                    pullRequest={pullRequestUrl}
                     userConfig={installedMod?.config?.userScope === 'active'}
                     flagged={flagged}
                   />

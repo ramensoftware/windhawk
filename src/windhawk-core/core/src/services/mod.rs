@@ -8,11 +8,13 @@
 //! (`tray`), the installed font families (`fonts`) over the `Fonts` port, the
 //! one-chord keyboard capture (`hotkey`) over the `HotkeyCapture` port, the
 //! review votes kept in the profile (`reviews`), the commands over a user's
-//! own configuration of a mod (`user_scope`), and the mod catalog's `Nuked`
-//! value (`nuke`).
+//! own configuration of a mod (`user_scope`), the mod catalog's `Nuked`
+//! value (`nuke`), and the offers made to an installed external mod
+//! (`external`).
 
 pub mod app_settings;
 pub mod compiler;
+pub mod external;
 pub mod fonts;
 pub mod hotkey;
 pub mod install;

@@ -66,6 +66,14 @@ export interface MockDataRegistry {
   // App-level settings
   appUISettings: AppUISettings;
   appSettings: AppSettings;
+  // The startup shortcut: whether the option applies (a portable copy), whether
+  // the shortcut runs this copy, and the file it runs when it is another copy's
+  // instead.
+  runAtStartup: {
+    available: boolean;
+    enabled: boolean;
+    otherTarget: string | null;
+  };
   // The account the host acts for, which a mod's user configuration belongs to.
   currentUser: CurrentUser;
 
@@ -780,6 +788,101 @@ mockNumberedRepositoryMods[FEATURED_MOD_ID] = {
   },
 };
 
+// External mods: submissions waiting for review, listed by the external catalog
+// under `external@<id>`, each revision named by the hash of its source. The
+// machine shows them and has two: one with a revision on offer, and one the
+// regular catalog has come to list by the same author, which overrides the
+// submission and is offered in its place.
+const revisionHash = (digit: string) => digit.repeat(64);
+
+// By its own author, who also names an X (Twitter) account, which the install
+// confirmation leaves out.
+function submissionMetadata(name: string, version: string): ModMetadata {
+  return {
+    name,
+    description: `${name}, waiting for review`,
+    version,
+    author: 'Sam Submitter',
+    github: 'https://github.com/sam-submitter',
+    twitter: 'https://twitter.com/sam_submitter',
+    include: ['explorer.exe'],
+  };
+}
+
+// Counted over the few machines that run a submission, which ranks it below the
+// catalog's mods. No reviews: a submission has none.
+const submissionDetails = {
+  users: 7,
+  rating: 6,
+  ratingBreakdown: [0, 0, 1, 1, 0],
+  defaultSorting: 0.5,
+  trendingSorting: 0.5,
+  published: 1762000000000,
+  updated: 1762900000000,
+};
+
+function submissionEntry(
+  name: string,
+  version: string,
+  sha256: string,
+  nuked?: string
+): RepositoryModType {
+  return {
+    repository: {
+      metadata: submissionMetadata(name, version),
+      details:
+        nuked === undefined ? submissionDetails : { ...submissionDetails, nuked },
+      source: {
+        url: `https://raw.githubusercontent.com/sam-submitter/windhawk-mods/${sha256.slice(0, 40)}/mods/submission.wh.cpp`,
+        sha256,
+      },
+      pullRequest: 'https://github.com/ramensoftware/windhawk-mods/pull/1234',
+    },
+  };
+}
+
+const mockExternalRepositoryMods: Record<string, RepositoryModType> = {
+  // Installed at 1.0, and listed at 1.1.
+  'external@revision-sample': submissionEntry('Revision sample', '1.1', revisionHash('b')),
+  // The catalog mod that overrides the installed `external@catalog-sample`, just
+  // published, with the submission's numbers.
+  'catalog-sample': {
+    repository: {
+      metadata: submissionMetadata('Catalog sample', '1.2'),
+      details: { ...submissionDetails, reviews: 0 },
+    },
+  },
+  'external@flagged-sample': submissionEntry(
+    'Flagged sample',
+    '1.0',
+    revisionHash('c'),
+    mockNukedReason
+  ),
+  'external@new-sample': submissionEntry('New sample', '1.0', revisionHash('d')),
+  // A submission of a mod the machine has from the catalog, which the regular
+  // catalog no longer lists: installing it replaces that one.
+  'external@asdf4': submissionEntry('Asdf 4', '1.0', revisionHash('e')),
+};
+
+const mockExternalInstalledMods: Record<string, ModDetailsType> = {
+  'external@revision-sample': {
+    metadata: submissionMetadata('Revision sample', '1.0'),
+    config: mockModConfig,
+    latestVersion: null,
+    userRating: 4,
+    sourceSha256: revisionHash('a'),
+    externalOffer: { kind: 'revision', version: '1.1', sha256: revisionHash('b') },
+  },
+  'external@catalog-sample': {
+    metadata: submissionMetadata('Catalog sample', '1.0'),
+    config: mockModConfig,
+    latestVersion: null,
+    userRating: 0,
+    sourceSha256: revisionHash('f'),
+    externalOffer: { kind: 'catalog', version: '1.2' },
+  },
+};
+
 const mockRepositoryMods: Record<string, RepositoryModType> = {
   // The sample mod, listed at the version an update of it would bring: it is the
   // one repository mod the machine has, under the same id `installedMods`
@@ -800,6 +903,7 @@ const mockRepositoryMods: Record<string, RepositoryModType> = {
     },
   },
   ...mockNumberedRepositoryMods,
+  ...mockExternalRepositoryMods,
 };
 
 // The reviews of the two mods that have any: the sample mod, which both
@@ -935,8 +1039,9 @@ export function repositoryModsListing(
         return [modId, mod];
       }
       // Named field by field rather than spread: the listing carries the mod and
-      // the version the machine last cached for it, which is what both hosts join
-      // in here, and nothing else an installed entry happens to hold.
+      // the version the machine last cached for it - for an external mod, its
+      // revision and the offer cached for it - which is what both hosts join in
+      // here, and nothing else an installed entry happens to hold.
       return [
         modId,
         {
@@ -946,6 +1051,7 @@ export function repositoryModsListing(
             config: installed.config,
             userRating: installed.userRating,
             latestVersion: installed.latestVersion,
+            ...externalFieldsOf(installed),
           },
         },
       ];
@@ -953,16 +1059,32 @@ export function repositoryModsListing(
   );
 }
 
+function externalFieldsOf(
+  installed: Pick<InstalledModDetails, 'sourceSha256' | 'externalOffer'>
+): Pick<InstalledModDetails, 'sourceSha256' | 'externalOffer'> {
+  return {
+    ...(installed.sourceSha256 !== undefined && {
+      sourceSha256: installed.sourceSha256,
+    }),
+    ...(installed.externalOffer && { externalOffer: installed.externalOffer }),
+  };
+}
+
 // The details an install or a recompile replies with, as a host answers them: what
 // the operation put on the machine, over the profile-held fields the listing taken
 // after it would name. The repository version stands as the machine last cached
 // it - an install does not go and look - so installing a version other than the
 // one it names leaves the offer standing, and a screen reading the two says so.
+//
+// `installedRevision` is the revision an install of an external mod put on the
+// machine, which takes the offer the host cached away with the revision it
+// replaced. A recompile passes none and leaves both as they were.
 export function installedModDetailsAfterOperation(
   mockData: MockDataRegistry,
   modId: string,
   metadata: ModMetadata,
-  config: ModConfig
+  config: ModConfig,
+  installedRevision?: string
 ): InstalledModDetails {
   const installed = mockData.installedMods[modId];
   return {
@@ -970,6 +1092,9 @@ export function installedModDetailsAfterOperation(
     config,
     latestVersion: installed?.latestVersion ?? null,
     userRating: installed?.userRating ?? 0,
+    ...(installedRevision !== undefined
+      ? { sourceSha256: installedRevision }
+      : installed && externalFieldsOf(installed)),
   };
 }
 
@@ -1048,6 +1173,7 @@ function appUISettingsOf(settings: AppSettings): Partial<AppUISettings> {
     loggingEnabled:
       settings.loggingVerbosity > 0 || settings.engine.loggingVerbosity > 0,
     safeMode: settings.safeMode,
+    showExternalMods: settings.showExternalMods,
     ...(settings.theme !== undefined && { theme: settings.theme }),
   };
 }
@@ -1072,6 +1198,18 @@ export function writeMockReply(
     if (details) {
       mockData.installedMods = withKey(mockData.installedMods, modId, details);
       mockData.modConfig = withKey(mockData.modConfig, modId, details.config);
+      // The family member the install took the place of is gone, its settings
+      // carried over to the mod that replaced it.
+      const replaced = request['replacesModId'] as string | undefined;
+      if (replaced) {
+        mockData.installedMods = withKey(mockData.installedMods, replaced, undefined);
+        mockData.modConfig = withKey(mockData.modConfig, replaced, undefined);
+        mockData.savedModSettings = withKey(
+          withKey(mockData.savedModSettings, modId, mockData.savedModSettings[replaced]),
+          replaced,
+          undefined
+        );
+      }
     }
     return;
   }
@@ -1137,6 +1275,17 @@ export function writeMockReply(
       mockData.appUISettings = {
         ...mockData.appUISettings,
         ...appUISettingsOf(mockData.appSettings),
+      };
+      break;
+    }
+    // A shortcut written over another copy's takes its place; a deleted one
+    // was this copy's, so the other copy's is left as it was.
+    case 'setRunAtStartup': {
+      const enabled = reply['enabled'] as boolean;
+      mockData.runAtStartup = {
+        ...mockData.runAtStartup,
+        enabled,
+        otherTarget: enabled ? null : mockData.runAtStartup.otherTarget,
       };
       break;
     }
@@ -1228,6 +1377,7 @@ export const defaultMockData: MockDataRegistry = {
     updateIsAvailable: false,
     updateIsAvailableBleedingEdge: false,
     safeMode: false,
+    showExternalMods: true,
   },
 
   currentUser: {
@@ -1244,9 +1394,11 @@ export const defaultMockData: MockDataRegistry = {
     alwaysCompileModsLocally: false,
     dontAutoShowToolkit: false,
     disableToolkitHotkey: false,
-    modTasksDialogDelay: 2000,
+    modTasksDialogDelay: 5000,
     safeMode: false,
     loggingVerbosity: 0,
+    showExternalMods: true,
+    externalModsUnavailable: false,
     engine: {
       loggingVerbosity: 0,
       include: ['a.exe', 'b.exe'],
@@ -1255,6 +1407,13 @@ export const defaultMockData: MockDataRegistry = {
       injectIntoIncompatiblePrograms: false,
       injectIntoGames: false,
     },
+  },
+
+  // An installed copy, as the settings above describe, which has no such option.
+  runAtStartup: {
+    available: false,
+    enabled: false,
+    otherTarget: null,
   },
 
   // ============================================================================
@@ -1292,6 +1451,7 @@ export const defaultMockData: MockDataRegistry = {
       latestVersion: null,
       userRating: 0,
     },
+    ...mockExternalInstalledMods,
   },
 
   featuredMods: {
@@ -1326,6 +1486,15 @@ export const defaultMockData: MockDataRegistry = {
         metadata: mockModMetadataAnnotated,
         readme: mockReadme,
         initialSettings: mockAnnotatedInitialSettings,
+      };
+    }
+    const submission = mockExternalInstalledMods[modId]?.metadata;
+    if (submission) {
+      return {
+        source: '// Mock local source...\n',
+        metadata: submission,
+        readme: mockReadme,
+        initialSettings: mockInitialSettings,
       };
     }
     return {
@@ -1449,6 +1618,8 @@ export const defaultMockData: MockDataRegistry = {
     asdf5: mockModConfig,
     asdf6: mockModConfig,
     asdf7: mockModConfig,
+    'external@revision-sample': mockModConfig,
+    'external@catalog-sample': mockModConfig,
   },
 
   newModConfig: mockModConfig,

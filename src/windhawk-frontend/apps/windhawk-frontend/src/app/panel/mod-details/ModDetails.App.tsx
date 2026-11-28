@@ -1,4 +1,9 @@
-import { isLocalModId, replaceEqualDeep } from '@app/utils';
+import {
+  familyMemberOf,
+  isExternalModId,
+  isLocalModId,
+  replaceEqualDeep,
+} from '@app/utils';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   useGetModSourceData,
@@ -13,7 +18,11 @@ import {
 } from '@app/webviewIPCMessages';
 import { type InstalledModEntry } from '../shared/installedMod';
 import { catalogNukedReason } from '../shared/nukedMod';
-import { resolveUpdateOffer, type UpdateOffer } from '../shared/updateOffer';
+import {
+  resolveExternalUpdateOffer,
+  resolveUpdateOffer,
+  type UpdateOffer,
+} from '../shared/updateOffer';
 import { useResync } from '../shared/useResync';
 import {
   ModDetailsView,
@@ -25,14 +34,18 @@ import {
   type ModDetailsState,
   type ShownVersion,
 } from './modDetailsState';
-import { useRepositoryModNuked } from './useRepositoryModName';
+import { useRepositoryListedMods } from './useRepositoryModName';
 
 export type RepositoryModDetails = {
   metadata?: ModMetadata;
   details?: RepositoryDetails;
+  // An external entry's revision, which its flag is read for, and its pull
+  // request.
+  revision?: string;
+  pullRequest?: string;
 };
 
-// What an owner can let its screen do with the mod. The three that run on a
+// What an owner can let its screen do with the mod. The ones that run on a
 // source are each absent where the owner has no such action: a screen showing
 // only mods that are already installed has nothing to install, and an absent
 // callback takes the action off the header rather than showing one that cannot
@@ -40,6 +53,9 @@ export type RepositoryModDetails = {
 export type ModActionCallbacks = {
   installMod?: (modSource: string) => void;
   updateMod?: (modSource: string) => void;
+  // Installs the catalog mod of an external mod's family in the external one's
+  // place, given the catalog mod's source: how its catalog offer is taken.
+  switchToCatalogMod?: (modSource: string) => void;
   forkModFromSource?: (modSource: string) => void;
   compileMod: () => void;
   enableMod: (enable: boolean) => void;
@@ -74,6 +90,10 @@ export type ModDetailsAppProps = {
   // each report itself unavailable. It says nothing about the tabs, which reach
   // the host on their own.
   actions?: ModActionCallbacks;
+  // The installed other member of the mod's family - `x` for `external@x`, and
+  // the reverse - which the owner's install takes the place of. Absent where
+  // none is installed.
+  replacesModId?: string;
 };
 
 interface Props {
@@ -131,11 +151,36 @@ export function ModDetailsApp({ modId, repositoryModDetails, goBack, appProps }:
     Record<string, number>
   >({});
 
+  const isExternal = isExternalModId(modId);
+
+  // An external mod's offer as the host's sync cached it, whether or not a
+  // stored suppression holds it off.
+  const externalOffer = isExternal
+    ? installedModDetails?.externalOffer
+    : undefined;
+
+  // The mod the repository side is read for: the mod itself, or, for an
+  // external mod offered its catalog mod in its place, that one, being what
+  // taking the offer installs.
+  const repositoryModId =
+    externalOffer?.kind === 'catalog' ? (familyMemberOf(modId) ?? modId) : modId;
+
+  // The revision a revision offer names, which the repository side is read at:
+  // taking the offer installs that revision, or nothing once the catalog lists
+  // another.
+  const offeredRevision =
+    externalOffer?.kind === 'revision' ? externalOffer.sha256 : undefined;
+
   // What a read that lands is judged against, rather than what its request closed
-  // over: the mod the screen is on.
+  // over: the mod the screen is on, and the mod and revision its repository side
+  // is read for.
   const modIdRef = useRef(modId);
+  const repositoryModIdRef = useRef(repositoryModId);
+  const offeredRevisionRef = useRef(offeredRevision);
   useEffect(() => {
     modIdRef.current = modId;
+    repositoryModIdRef.current = repositoryModId;
+    offeredRevisionRef.current = offeredRevision;
   });
 
   // IPC Hook: Fetch installed mod source
@@ -184,26 +229,35 @@ export function ModDetailsApp({ modId, repositoryModDetails, goBack, appProps }:
 
   // IPC Hook: Fetch the repository's source, at the latest version or a named one
   const { getRepositoryModSourceData } = useGetRepositoryModSourceData();
-  // A read for no version is of the latest one, which stands whatever is picked.
-  // A versioned one goes to the picked slot under the version it was asked for,
-  // which is what leaves one the pick has since moved off readable as the stale
-  // thing it is.
+  // A read for no version is of the latest one, which stands whatever is picked,
+  // or of the offered revision while there is one. A versioned one goes to the
+  // picked slot under the version it was asked for, which is what leaves one the
+  // pick has since moved off readable as the stale thing it is.
   const readRepositorySource = useCallback(
     async (version?: string) => {
       const result = await getRepositoryModSourceData(
-        version ? { modId, version } : { modId }
+        version
+          ? { modId: repositoryModId, version }
+          : offeredRevision
+            ? { modId: repositoryModId, revision: offeredRevision }
+            : { modId: repositoryModId }
       );
-      if (result.status !== 'reply' || modIdRef.current !== modId) {
+      if (
+        result.status !== 'reply' ||
+        repositoryModIdRef.current !== repositoryModId ||
+        offeredRevisionRef.current !== offeredRevision
+      ) {
         return;
       }
-      const data = result.data.data;
+      const { error } = result.data;
+      const data = error ? { ...result.data.data, error } : result.data.data;
       setSourceDataMap(prev =>
         version
           ? { ...prev, picked: { version, data } }
           : { ...prev, latest: data }
       );
     },
-    [getRepositoryModSourceData, modId]
+    [getRepositoryModSourceData, repositoryModId, offeredRevision]
   );
 
   // Everything above describes one mod, and the mod on screen can change without
@@ -216,6 +270,22 @@ export function ModDetailsApp({ modId, repositoryModDetails, goBack, appProps }:
     setSourceDataMap({ installed: null, latest: null, picked: null });
     setChosenView(null);
     setVersionTimestamps({});
+  }
+
+  // The repository side alone moves with an external mod's offer, which can
+  // come to be of its catalog mod, or of another revision, while the screen is
+  // up.
+  const [shownRepositoryModId, setShownRepositoryModId] =
+    useState(repositoryModId);
+  const [shownOfferedRevision, setShownOfferedRevision] =
+    useState(offeredRevision);
+  if (
+    shownRepositoryModId !== repositoryModId ||
+    shownOfferedRevision !== offeredRevision
+  ) {
+    setShownRepositoryModId(repositoryModId);
+    setShownOfferedRevision(offeredRevision);
+    setSourceDataMap(prev => ({ ...prev, latest: null, picked: null }));
   }
 
   // Whether this screen looks at the repository at all, which is the owner's to
@@ -286,6 +356,14 @@ export function ModDetailsApp({ modId, repositoryModDetails, goBack, appProps }:
     shown.kind === 'picked' ? pickedSourceData : sourceDataMap.latest;
   const actionSource = selectedModSourceData?.source ?? null;
 
+  // What that source says of the mod, which is the metadata on screen unless
+  // the installed version is. For an external mod offered its catalog mod, it
+  // is the catalog mod's.
+  const actionMetadata: ModMetadata =
+    shown.kind === 'installed'
+      ? (selectedModSourceData?.metadata ?? {})
+      : modMetadata;
+
   // Version selector handlers. Neither clears the picked slot: what is in it says
   // which version it is for, so a slot left behind is read as the stale answer it
   // is - and where it turns out to be the version picked next, it is that
@@ -320,10 +398,13 @@ export function ModDetailsApp({ modId, repositoryModDetails, goBack, appProps }:
   const listedRepositoryVersion = repositoryModDetails?.metadata?.version;
 
   // The version the host last cached for the mod on the machine, which is its own
-  // answer about the repository. Read off the entry for the same reason as above:
-  // every config write hands over a new entry, and this moves only when a check
-  // comes back.
-  const cachedRepositoryVersion = installedModDetails?.latestVersion;
+  // answer about the repository - for an external mod, the version label of the
+  // offer it cached. Read off the entry for the same reason as above: every
+  // config write hands over a new entry, and this moves only when a check comes
+  // back.
+  const cachedRepositoryVersion = isExternal
+    ? externalOffer?.version
+    : installedModDetails?.latestVersion;
 
   // Where the repository side of the mod stands. The two facts it carries are
   // apart because they answer apart: the version is named by whichever side
@@ -405,14 +486,21 @@ export function ModDetailsApp({ modId, repositoryModDetails, goBack, appProps }:
   // version there, which is what leaves an offer out of the answer.
   //
   // For a mod that is on the machine: an offer is of a version to replace the
-  // one installed, and a suppression is stored on a config there is none of.
-  const offer: UpdateOffer = installedModDetails
-    ? resolveUpdateOffer({
-        installedVersion,
-        repositoryVersion,
-        storedSuppression,
-      })
-    : { kind: 'none' };
+  // one installed, and a suppression is stored on a config there is none of. An
+  // external mod's is the one the host cached, by the external rule.
+  const offer: UpdateOffer = !installedModDetails
+    ? { kind: 'none' }
+    : isExternal
+      ? resolveExternalUpdateOffer({
+          offer: externalOffer,
+          sourceSha256: installedModDetails.sourceSha256,
+          storedSuppression,
+        })
+      : resolveUpdateOffer({
+          installedVersion,
+          repositoryVersion,
+          storedSuppression,
+        });
 
   // The version an install or update action would put on the machine: the one
   // asked for by name, or the one the repository is offering.
@@ -442,17 +530,56 @@ export function ModDetailsApp({ modId, repositoryModDetails, goBack, appProps }:
   // offer, read off the listing this screen was handed whichever version is on
   // screen: the details beside the listing are handed to the view for the latest
   // version alone, and they can flag any version. A screen handed none, which is
-  // every screen of a mod on the machine, reads them off the session's listing.
-  const listedNuked = useRepositoryModNuked(
-    modId,
-    !repositoryModDetails && !!loadRepositoryData && !isLocalModId(modId)
+  // every screen of a mod on the machine, reads them off the session's listing -
+  // as does an external mod's, for its pull request and whether it is listed at
+  // all.
+  const handedRepositorySide =
+    !!repositoryModDetails && repositoryModId === modId;
+  const readListing =
+    !isLocalModId(modId) &&
+    !handedRepositorySide &&
+    (!!loadRepositoryData || isExternal);
+  const [ownListing, repositoryListing] = useRepositoryListedMods(
+    [modId, repositoryModId],
+    readListing
   );
-  const catalogDetails = repositoryModDetails
+  const catalogDetails = handedRepositorySide
     ? repositoryModDetails.details
-    : { nuked: listedNuked };
-  const flagged = catalogNukedReason(catalogDetails, movingTo);
+    : { nuked: repositoryListing.listed?.nuked };
+  // An external entry flags revisions rather than versions: an install brings
+  // the revision the entry lists, and taking an offer the revision it names. A
+  // submission on the machine with nothing on offer brings none.
+  const flaggedByRevision = isExternalModId(repositoryModId);
+  // The repository refuses the source of a revision its catalog flags, which
+  // settles the flag of the revision read where the listing has not caught up.
+  const refusedReason =
+    flaggedByRevision &&
+    (!installedModDetails || offeredRevision) &&
+    sourceDataMap.latest?.error?.code === 'MOD_NUKED'
+      ? sourceDataMap.latest.error.message
+      : null;
+  const flagged =
+    catalogNukedReason(
+      catalogDetails,
+      flaggedByRevision
+        ? installedModDetails
+          ? offeredRevision
+          : handedRepositorySide
+            ? repositoryModDetails.revision
+            : repositoryListing.listed?.revision
+        : movingTo
+    ) ?? refusedReason;
   const offerFlagged =
-    offer.kind !== 'none' && !!catalogNukedReason(catalogDetails, offer.version);
+    offer.kind !== 'none' &&
+    (!!catalogNukedReason(
+      catalogDetails,
+      flaggedByRevision ? offeredRevision : offer.version
+    ) ||
+      !!refusedReason);
+
+  // Taking an external mod's catalog offer installs that mod in its place,
+  // which the owner wires apart from an update.
+  const switchesToCatalog = externalOffer?.kind === 'catalog';
 
   // The actions the header leads with, resolved only for a screen that can run
   // them: one that wires none has no action to resolve, and the pair is what
@@ -464,9 +591,15 @@ export function ModDetailsApp({ modId, repositoryModDetails, goBack, appProps }:
           offer,
           isDowngrade,
           isLocalMod: isLocalModId(modId),
+          external: isExternal
+            ? { offerKind: externalOffer?.kind ?? null }
+            : null,
+          familyMemberInstalled: !!appProps.replacesModId,
           can: {
             install: !!modActions.installMod,
-            update: !!modActions.updateMod,
+            update: switchesToCatalog
+              ? !!modActions.switchToCatalogMod
+              : !!modActions.updateMod,
             forkFromSource: !!modActions.forkModFromSource,
           },
           hasSource: !!actionSource,
@@ -475,7 +608,11 @@ export function ModDetailsApp({ modId, repositoryModDetails, goBack, appProps }:
         }),
         callbacks: {
           installMod: runOnActionSource(modActions.installMod),
-          updateMod: runOnActionSource(modActions.updateMod),
+          updateMod: runOnActionSource(
+            switchesToCatalog
+              ? modActions.switchToCatalogMod
+              : modActions.updateMod
+          ),
           forkModFromSource: runOnActionSource(modActions.forkModFromSource),
           disableUpdates: (suppression: UpdateSuppression) =>
             storeSuppression(formatSuppression(suppression)),
@@ -509,6 +646,7 @@ export function ModDetailsApp({ modId, repositoryModDetails, goBack, appProps }:
     // What the header draws and what runs behind it, or null for a screen that
     // wires none of it - which is also what takes the version selector away.
     headerActions,
+    actionMetadata,
     remembersActiveTab: !!appProps.remembersActiveTab,
 
     // Version selector state
@@ -526,6 +664,18 @@ export function ModDetailsApp({ modId, repositoryModDetails, goBack, appProps }:
         (shown.kind === 'latest' && repositoryModDetails?.details) || undefined
       }
       flagged={flagged}
+      external={
+        isExternal
+          ? {
+              pullRequest: handedRepositorySide
+                ? repositoryModDetails.pullRequest
+                : ownListing.listed?.pullRequest,
+              // The catalog offer says where the mod went.
+              unlisted:
+                !!installedModDetails && !switchesToCatalog && ownListing.unlisted,
+            }
+          : undefined
+      }
       modSourceData={modSourceData}
       installedModSourceData={sourceDataMap.installed}
       selectedModSourceData={selectedModSourceData}

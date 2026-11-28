@@ -1,4 +1,4 @@
-import { getDisplayModId } from '@app/utils';
+import { getDisplayModId, isExternalModId } from '@app/utils';
 import { faTriangleExclamation } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { Checkbox, Tag, Tooltip } from 'antd';
@@ -126,12 +126,15 @@ const FacetLabel = styled.div`
   white-space: nowrap;
 `;
 
-// An off-screen twin of the facet titles, used only to measure their rendered width. It
+// A hidden twin of the facet titles, used only to measure their rendered width. It
 // must carry the same font as FacetLabel so the measurement matches what is displayed.
+// The box is zero-size and clips the titles, so they keep their natural width without
+// taking up space or adding to the dialog's scroll range in either direction.
 const FacetMeasurer = styled.div`
   position: absolute;
-  left: -9999px;
-  top: 0;
+  width: 0;
+  height: 0;
+  overflow: hidden;
   visibility: hidden;
   pointer-events: none;
   white-space: nowrap;
@@ -186,9 +189,10 @@ export function UserDataSelectionForm({
   const configLabel = t('settings.userData.config');
 
   // Size the facet columns to the wider of the two titles (plus a margin) so neither
-  // wraps. On the first pass the measurer can still be unlaid-out (the modal may be
-  // mid-mount), which would read 0, so measure through a ResizeObserver that fires again
-  // once it has a real box and whenever a title changes, e.g. on a language switch.
+  // wraps. On the first pass the titles can still be unlaid-out (the modal may be
+  // mid-mount), which would read 0, so measure through a ResizeObserver on the titles
+  // that fires again once they have a real box and whenever one changes, e.g. on a
+  // language switch.
   const measureRef = useRef<HTMLDivElement>(null);
   const [facetColumnWidth, setFacetColumnWidth] = useState<number>();
   useLayoutEffect(() => {
@@ -196,18 +200,22 @@ export function UserDataSelectionForm({
     if (!el) {
       return;
     }
+    // offsetWidth is the layout width, which the transform of the dialog's zoom
+    // animation does not scale.
     const measure = () => {
       let widest = 0;
-      for (const child of Array.from(el.children)) {
-        widest = Math.max(widest, child.getBoundingClientRect().width);
+      for (const child of Array.from(el.children) as HTMLElement[]) {
+        widest = Math.max(widest, child.offsetWidth);
       }
       if (widest > 0) {
-        setFacetColumnWidth(Math.ceil(widest) + FACET_COLUMN_MARGIN);
+        setFacetColumnWidth(widest + FACET_COLUMN_MARGIN);
       }
     };
     measure();
     const observer = new ResizeObserver(measure);
-    observer.observe(el);
+    for (const child of Array.from(el.children)) {
+      observer.observe(child);
+    }
     return () => observer.disconnect();
   }, [settingsLabel, configLabel]);
 
@@ -291,7 +299,7 @@ export function UserDataSelectionForm({
       >
         {t('settings.userData.appSettings')}
         {!appSettingsAvailable && (
-          <Tag style={{ marginLeft: 8 }}>
+          <Tag style={{ marginInlineStart: 8 }}>
             {t('settings.userData.notInArchive')}
           </Tag>
         )}
@@ -320,8 +328,12 @@ export function UserDataSelectionForm({
                 {t('general.contextMenu.selectAll')}
               </Checkbox>
             </IncludeCell>
-            <FacetLabel>{settingsLabel}</FacetLabel>
-            <FacetLabel>{configLabel}</FacetLabel>
+            <FacetLabel data-testid="user-data-facet-title">
+              {settingsLabel}
+            </FacetLabel>
+            <FacetLabel data-testid="user-data-facet-title">
+              {configLabel}
+            </FacetLabel>
           </HeaderRow>
 
           {rows.length === 0 ? (
@@ -376,6 +388,9 @@ export function UserDataSelectionForm({
                       </Checkbox>
                       {row.isLocal && (
                         <Tag color="blue">{t('settings.userData.local')}</Tag>
+                      )}
+                      {isExternalModId(row.modId) && (
+                        <Tag color="orange">{t('settings.userData.external')}</Tag>
                       )}
                       {overwriteModIds?.has(row.modId) && (
                         <Tooltip title={t('settings.userData.alreadyInstalled')}>

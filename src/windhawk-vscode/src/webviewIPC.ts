@@ -29,6 +29,7 @@ import {
   GetModVersionsReplyData,
   GetRepositoryModSourceDataReplyData,
   GetRepositoryModsReplyData,
+  GetRunAtStartupReplyData,
   HotkeyCaptureProgressEventData,
   ImportUserDataProgressEventData,
   ImportUserDataReplyData,
@@ -655,6 +656,21 @@ export function updateAppSettingsReply(
   const msg: Reply = {
     type: 'reply',
     command: 'updateAppSettings',
+    messageId,
+    data,
+  };
+  webview.postMessage(msg);
+}
+
+export function getRunAtStartupReply(
+  webview: vscode.Webview | undefined,
+  messageId: number,
+  data: GetRunAtStartupReplyData
+) {
+  if (!webview) return;
+  const msg: Reply = {
+    type: 'reply',
+    command: 'getRunAtStartup',
     messageId,
     data,
   };

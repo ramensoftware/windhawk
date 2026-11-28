@@ -1,11 +1,12 @@
 import { AppUISettingsContext } from '@app/appUISettings';
 import { ProgressSpin } from '@app/components/ProgressSpin';
-import { isLocalModId, readStoredValue, writeStoredValue } from '@app/utils';
+import { isCatalogModId, readStoredValue, writeStoredValue } from '@app/utils';
 import type {
   GetModSourceDataReplyData,
   ModConfig,
   ModMetadata,
   RepositoryDetails,
+  WireError,
 } from '@app/webviewIPCMessages';
 import { Badge, Button, Card, Radio, Result, Tooltip } from 'antd';
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
@@ -13,7 +14,10 @@ import { useTranslation } from 'react-i18next';
 import styled, { css } from 'styled-components';
 import { compareToRepository } from '../shared/updateOffer';
 import { useScrollRestoration } from '../shared/useScrollRestoration';
-import ModDetailsHeader, { type ModDetailsHeaderAppProps } from './ModDetailsHeader';
+import ModDetailsHeader, {
+  type ExternalModNotice,
+  type ModDetailsHeaderAppProps,
+} from './ModDetailsHeader';
 import type { ModDetailsState, ShownVersion } from './modDetailsState';
 import ModDetailsChangelog from './tabs/ModDetailsChangelog';
 import ModDetailsReadme from './tabs/ModDetailsReadme';
@@ -94,8 +98,11 @@ const NoDataMessage = styled.div`
 // A source read as the host answers one, taken from the reply type rather than
 // restated. The repository's reply carries the same shape, and a read that
 // failed is this with every field null rather than nothing at all - which is
-// what tells it from a read still on its way.
-export type ModSourceData = GetModSourceDataReplyData['data'];
+// what tells it from a read still on its way. A failed read keeps the error its
+// reply carried, where there was one.
+export type ModSourceData = GetModSourceDataReplyData['data'] & {
+  error?: WireError;
+};
 
 const TAB_KEYS = [
   'details',
@@ -140,7 +147,7 @@ const VIEW_VALUES = {
 
 interface ModVersionSelectorProps {
   // Version state
-  isLocalMod: boolean;
+  isCatalogMod: boolean;
   state: ModDetailsState;
   repository: RepositoryStatus | null;
 
@@ -151,12 +158,13 @@ interface ModVersionSelectorProps {
 
 function ModVersionSelector(props: ModVersionSelectorProps) {
   const { t } = useTranslation();
-  const { isLocalMod, state, repository, onShowVersion, onOpenVersionModal } = props;
+  const { isCatalogMod, state, repository, onShowVersion, onOpenVersionModal } = props;
   const { installed, shown } = state;
 
-  // The versions are the repository's, and a local mod has none: it is the one
-  // copy of itself, with nothing to switch between.
-  if (isLocalMod) {
+  // The versions are the catalog's. A local mod has none: it is the one copy of
+  // itself, with nothing to switch between. Nor has an external mod, whose
+  // version label does not name a revision.
+  if (!isCatalogMod) {
     return null;
   }
 
@@ -224,7 +232,7 @@ function ModVersionSelector(props: ModVersionSelectorProps) {
 interface ModDetailsTabContentProps {
   // Tab state
   modId: string;
-  isLocalMod: boolean;
+  isCatalogMod: boolean;
   shown: ShownVersion;
   activeTab: TabKey;
   // The installed mod's config, null where there is none.
@@ -248,7 +256,7 @@ function ModDetailsTabContent(props: ModDetailsTabContentProps) {
   const { t } = useTranslation();
   const {
     modId,
-    isLocalMod,
+    isCatalogMod,
     shown,
     activeTab,
     config,
@@ -286,13 +294,30 @@ function ModDetailsTabContent(props: ModDetailsTabContentProps) {
   // A source that arrived carrying none is a read that failed, whichever version
   // it was for: the copy on the machine goes unreadable like any other, and the
   // tab that diffs it against the repository fails on either side.
-  if (sourcesRead.some((sourceData) => !sourceData?.source)) {
+  const failedReads = sourcesRead.filter((sourceData) => !sourceData?.source);
+  if (failedReads.length > 0) {
+    // A source served unlike the revision its catalog lists, or of a revision
+    // the catalog flags, is refused the same way to a retry.
+    const failedWith = (code: string) =>
+      failedReads.every((sourceData) => sourceData?.error?.code === code);
+    const mismatched = failedWith('SOURCE_HASH_MISMATCH');
+    const nuked = failedWith('MOD_NUKED');
     return (
       <TabLoadFailedResult
         status="error"
-        title={t('general.status.loadingFailedTitle')}
-        subTitle={t('general.status.loadingFailedSubtitle')}
-        extra={onRetryLoad ? [
+        title={
+          nuked
+            ? t('mod.nuked.title')
+            : t('general.status.loadingFailedTitle')
+        }
+        subTitle={
+          mismatched
+            ? t('mod.sourceHashMismatch')
+            : nuked
+              ? t('mod.nuked.versionUnavailable')
+              : t('general.status.loadingFailedSubtitle')
+        }
+        extra={onRetryLoad && !mismatched && !nuked ? [
           <Button
             type="primary"
             key="try-again"
@@ -307,7 +332,7 @@ function ModDetailsTabContent(props: ModDetailsTabContentProps) {
 
   if (activeTab === 'details') {
     return modSourceData?.readme ? (
-      <ModDetailsReadme markdown={modSourceData.readme} isLocalMod={isLocalMod} />
+      <ModDetailsReadme markdown={modSourceData.readme} isCatalogMod={isCatalogMod} />
     ) : (
       <NoDataMessage>{t('modDetails.details.noData')}</NoDataMessage>
     );
@@ -392,6 +417,8 @@ export interface ModDetailsViewProps {
   // The reason the catalog entry flags the version an install or update here
   // would bring for.
   flagged?: string | null;
+  // Where an external mod was submitted, and whether it is no longer listed.
+  external?: ExternalModNotice;
 
   // Source data for current view
   modSourceData: ModSourceData | null;
@@ -429,6 +456,7 @@ export function ModDetailsView(props: ModDetailsViewProps) {
     modMetadata,
     repositoryDetails,
     flagged,
+    external,
     modSourceData,
     installedModSourceData = null,
     selectedModSourceData = null,
@@ -436,7 +464,7 @@ export function ModDetailsView(props: ModDetailsViewProps) {
     onRetryLoad,
   } = props;
 
-  const isLocalMod = isLocalModId(modId);
+  const isCatalogMod = isCatalogModId(modId);
 
   // The button belongs to the list behind this screen, and only the app
   // draws one: a screen with nothing behind it - the editor's preview - has none
@@ -527,7 +555,8 @@ export function ModDetailsView(props: ModDetailsViewProps) {
     tabHeader('code', t('modDetails.code.title')),
   ];
 
-  if (!isLocalMod) {
+  // Changelogs are published for catalog mods alone.
+  if (isCatalogMod) {
     tabList.push(tabHeader('changelog', t('modDetails.changelog.title')));
   }
 
@@ -562,7 +591,7 @@ export function ModDetailsView(props: ModDetailsViewProps) {
   const offerAction = appViewProps?.headerActions?.actions.offer;
   if (
     offerAction?.kind === 'update' ||
-    (offerAction?.kind === 'allow-updates' && offerAction.refusedVersion)
+    (offerAction?.kind === 'allow-updates' && offerAction.refusedVersion !== null)
   ) {
     tabList.push(tabHeader('changes', t('modDetails.changes.title')));
   }
@@ -593,7 +622,7 @@ export function ModDetailsView(props: ModDetailsViewProps) {
   // a screen with neither wired has nothing to pick one for.
   const versionSelectorNode = appViewProps?.headerActions && (
     <ModVersionSelector
-      isLocalMod={isLocalMod}
+      isCatalogMod={isCatalogMod}
       state={state}
       repository={appViewProps.repositoryStatus}
       onShowVersion={appViewProps.onShowVersion}
@@ -628,6 +657,7 @@ export function ModDetailsView(props: ModDetailsViewProps) {
             state={state}
             repositoryDetails={repositoryDetails}
             flagged={flagged}
+            external={external}
             goBack={goBack}
             appHeaderProps={appViewProps}
           />
@@ -645,7 +675,7 @@ export function ModDetailsView(props: ModDetailsViewProps) {
       >
         <ModDetailsTabContent
           modId={modId}
-          isLocalMod={isLocalMod}
+          isCatalogMod={isCatalogMod}
           shown={shown}
           activeTab={availableActiveTab}
           config={installed?.config ?? null}
