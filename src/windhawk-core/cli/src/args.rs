@@ -116,6 +116,13 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: DataCommand,
     },
+    /// Run health, conflict, and runtime integrity diagnostics.
+    Doctor(DoctorArgs),
+    /// Export or apply declarative mod and theme presets.
+    Preset {
+        #[command(subcommand)]
+        command: PresetCommand,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -573,4 +580,48 @@ pub enum UpdateCommand {
     Status,
     /// Download and launch the Windhawk installer. Requires --yes.
     Run,
+}
+
+#[derive(Args, Debug)]
+pub struct DoctorArgs {
+    /// Exit with code 1 on warnings as well as failures.
+    #[arg(long)]
+    pub strict: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PresetCommand {
+    /// Export installed mods and settings into a shareable preset JSON file.
+    Export(PresetExportArgs),
+    /// Apply a preset JSON file idempotently (installing missing mods and syncing settings).
+    Apply(PresetApplyArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct PresetExportArgs {
+    /// Destination JSON file path.
+    #[arg(value_name = "path")]
+    pub path: String,
+    /// Human-readable preset name.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Optional preset description.
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Optional comma-separated list of mod IDs to include (defaults to all installed mods).
+    #[arg(long, value_name = "id1,id2")]
+    pub mods: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct PresetApplyArgs {
+    /// Path to the preset JSON file.
+    #[arg(value_name = "path")]
+    pub path: String,
+    /// Preview actions without installing mods or modifying settings.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    /// Disable any currently enabled mods not listed in the preset.
+    #[arg(long = "disable-others")]
+    pub disable_others: bool,
 }

@@ -93,6 +93,8 @@ fn run_command(
             }
             DataCommand::Import(args) => commands::data::import(&load_env(global)?, args),
         },
+        TopCommand::Doctor(args) => commands::doctor::run(&load_env(global)?, args),
+        TopCommand::Preset { command } => commands::preset::dispatch(&load_env(global)?, command),
     }
 }
 

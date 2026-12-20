@@ -83,6 +83,10 @@ void EnsureStoragePermissions() noexcept try {
                GENERIC_READ | GENERIC_EXECUTE);
     ensureFile(storageManager.GetModsWritablePath(), kFileModifyAccess);
     ensureFile(storageManager.GetSymbolsPath(), kFileModifyAccess);
+    // Trust-Tiered SymbolCache: privileged processes (High IL / SYSTEM) write
+    // PDBs here; standard and sandboxed processes get read-only access so they
+    // cannot poison symbols consumed by elevated targets.
+    ensureFile(storageManager.GetPrivilegedSymbolsPath(), GENERIC_READ);
 
     // Portable installs keep settings in INI files, so there are no registry
     // permissions to ensure.
@@ -114,6 +118,11 @@ void EnsureStoragePermissions() noexcept try {
     // so it adds no meaningful privilege while matching the file grant.
     ensureRegistry(registryKey->second + L"\\ModsWritable",
                    KEY_READ | KEY_WRITE | DELETE);
+    // Privileged symbol cache registry tier: writable only by SYSTEM and
+    // Administrators (inherited from HKLM), readable by everyone so medium and
+    // sandboxed processes can reuse verified offsets without re-downloading.
+    ensureRegistry(registryKey->second + L"\\ModsWritablePrivileged",
+                   KEY_READ);
 } catch (const std::exception& e) {
     LOG(L"EnsureStoragePermissions failed: %S", e.what());
 } catch (...) {

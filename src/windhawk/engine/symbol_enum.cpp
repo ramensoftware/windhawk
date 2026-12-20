@@ -49,7 +49,7 @@ std::wstring GetSymbolsSearchPath(PCWSTR symbolServer) {
     PCWSTR defaultSymbolServer = L"https://msdl.microsoft.com/download/symbols";
 
     std::wstring symSearchPath = L"srv*";
-    symSearchPath += StorageManager::GetInstance().GetSymbolsPath();
+    symSearchPath += StorageManager::GetInstance().GetEffectiveSymbolsPath();
     symSearchPath += L'*';
     symSearchPath += symbolServer ? symbolServer : defaultSymbolServer;
 
@@ -459,7 +459,7 @@ void CleanUpUnusedPdbVersions(const std::filesystem::path& pdbPath) noexcept
     }
 
     // The store layout is <symbols>\<pdb name>\<pdb version>\<pdb name>.
-    auto symbolsPath = storageManager.GetSymbolsPath();
+    auto symbolsPath = storageManager.GetEffectiveSymbolsPath();
     auto versionPath = pdbPath.parent_path();
     auto pdbFolderPath = versionPath.parent_path();
     if (!PathsEqual(pdbFolderPath.parent_path().native(),
@@ -890,6 +890,7 @@ wil::com_ptr<IDiaDataSource> SymbolEnum::LoadMsdia() {
 
     void** msdiaLoadLibraryExWPtr = Functions::FindImportPtr(
         m_msdiaModule.get(), "kernel32.dll", "LoadLibraryExW");
+    THROW_HR_IF_NULL(E_FAIL, msdiaLoadLibraryExWPtr);
 
     {
         auto lock = g_msdiaPatchLock.lock_exclusive();
