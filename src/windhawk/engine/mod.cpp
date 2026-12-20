@@ -808,24 +808,77 @@ bool IsHybridModule(const IMAGE_DOS_HEADER* dosHeader,
         return false;
     }
 
+    DWORD loadConfigRva =
+        opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
     DWORD directorySize =
         opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
-
-    auto* cfg =
-        (const IMAGE_LOAD_CONFIG_DIRECTORY*)((const char*)dosHeader +
-                                             opt->DataDirectory
-                                                 [IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG]
-                                                     .VirtualAddress);
 
     constexpr DWORD kMinSize =
         offsetof(IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer) +
         sizeof(IMAGE_LOAD_CONFIG_DIRECTORY::CHPEMetadataPointer);
 
-    if (directorySize < kMinSize || cfg->Size < kMinSize) {
+    if (directorySize < kMinSize || loadConfigRva >= opt->SizeOfImage ||
+        opt->SizeOfImage - loadConfigRva < kMinSize) {
+        return false;
+    }
+
+    auto* cfg =
+        (const IMAGE_LOAD_CONFIG_DIRECTORY*)((const char*)dosHeader +
+                                             loadConfigRva);
+
+    if (cfg->Size < kMinSize) {
         return false;
     }
 
     return cfg->CHPEMetadataPointer != 0;
+}
+
+bool IsRvaInExecutableSection(HMODULE module, ULONG_PTR rva) {
+    if (rva == 0 || !module) {
+        return false;
+    }
+
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return false;
+    }
+
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+        reinterpret_cast<const BYTE*>(module) + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return false;
+    }
+
+    const auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) {
+            continue;
+        }
+        const DWORD size = sec->Misc.VirtualSize ? sec->Misc.VirtualSize
+                                                 : sec->SizeOfRawData;
+        if (rva >= sec->VirtualAddress &&
+            rva < static_cast<ULONG_PTR>(sec->VirtualAddress) + size) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+DWORD GetModuleHeadersSize(HMODULE module) {
+    if (!module) {
+        return 0;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return 0;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+        reinterpret_cast<const BYTE*>(module) + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return 0;
+    }
+    return nt->OptionalHeader.SizeOfHeaders;
 }
 
 class HookSymbolsSession {
@@ -863,6 +916,13 @@ class HookSymbolsSession {
         const auto* symbolHook = *it;
 
         if (symbolHook->hookFunction) {
+            ULONG_PTR rva = (ULONG_PTR)address - (ULONG_PTR)m_module;
+            if (!IsRvaInExecutableSection(m_module, rva)) {
+                LOG(L"Ignoring non-executable hook target %p (RVA 0x%Ix) for %.*s",
+                    address, rva, wil::safe_cast<int>(symbol.length()),
+                    symbol.data());
+                return false;
+            }
             m_pendingHooks.emplace_back(address, symbolHook->hookFunction,
                                         symbolHook->pOriginalFunction);
             VERBOSE(L"To be hooked %p: %.*s", address,
@@ -896,11 +956,31 @@ class HookSymbolsSession {
         std::optional<ULONGLONG> cachedErrorForThrottleMaxTime) {
         std::wstring cacheBuffer;
         try {
-            auto symbolCache =
-                StorageManager::GetInstance().GetModWritableConfig(
-                    m_loadedMod->GetModName(), L"SymbolCache", false);
-            cacheBuffer =
-                symbolCache->GetString(m_cacheStrKey.c_str()).value_or(L"");
+            auto& storageManager = StorageManager::GetInstance();
+            const bool usePrivilegedTier =
+                !storageManager.IsPortable() &&
+                storageManager.IsCurrentProcessPrivileged();
+
+            if (!storageManager.IsPortable()) {
+                // Privileged processes ONLY read the privileged tier; standard
+                // and sandboxed processes check the privileged tier first
+                // (read-only) before falling back to the shared writable tier.
+                auto privilegedCache = storageManager.GetModWritableConfig(
+                    m_loadedMod->GetModName(), L"SymbolCache", false,
+                    /*privilegedTier=*/true);
+                cacheBuffer =
+                    privilegedCache->GetString(m_cacheStrKey.c_str())
+                        .value_or(L"");
+            }
+
+            if (cacheBuffer.empty() && !usePrivilegedTier) {
+                auto symbolCache = storageManager.GetModWritableConfig(
+                    m_loadedMod->GetModName(), L"SymbolCache", false,
+                    /*privilegedTier=*/false);
+                cacheBuffer =
+                    symbolCache->GetString(m_cacheStrKey.c_str()).value_or(L"");
+            }
+
             if (cacheBuffer.empty()) {
                 return ResolveSymbolsFromCacheResult::kNoCache;
             }
@@ -980,14 +1060,19 @@ class HookSymbolsSession {
 
         // The cache isn't trusted: the registry cache is world writable by
         // design, and the online cache comes from a mod-configured URL. An
-        // offset outside the image would place a hook at an address of the
-        // cache writer's choosing, so reject the whole entry.
+        // offset outside the image (or inside the PE headers) would place a
+        // hook at an address of the cache writer's choosing, so reject the
+        // whole entry.
+        const ULONGLONG minValidOffset = GetModuleHeadersSize(m_module);
         for (size_t i = 3; i + 1 < cacheParts.size(); i += 2) {
             const auto& address = cacheParts[i + 1];
-            if (address.length() != 0 &&
-                ParseCachedOffset(address) >= m_moduleImageSize) {
-                LOG(L"Ignoring symbol cache with an out of bounds offset");
-                return false;
+            if (address.length() != 0) {
+                ULONGLONG offset = ParseCachedOffset(address);
+                if (offset == 0 || offset < minValidOffset ||
+                    offset >= m_moduleImageSize) {
+                    LOG(L"Ignoring symbol cache with an out of bounds offset");
+                    return false;
+                }
             }
         }
 
@@ -1059,9 +1144,13 @@ class HookSymbolsSession {
 
     bool UpdateSymbolsCache() {
         try {
-            auto symbolCache =
-                StorageManager::GetInstance().GetModWritableConfig(
-                    m_loadedMod->GetModName(), L"SymbolCache", true);
+            auto& storageManager = StorageManager::GetInstance();
+            const bool writePrivilegedTier =
+                !storageManager.IsPortable() &&
+                storageManager.IsCurrentProcessPrivileged();
+            auto symbolCache = storageManager.GetModWritableConfig(
+                m_loadedMod->GetModName(), L"SymbolCache", true,
+                writePrivilegedTier);
             symbolCache->SetString(m_cacheStrKey.c_str(),
                                    m_newSystemCacheStr.c_str());
             return true;
@@ -1102,9 +1191,13 @@ class HookSymbolsSession {
             errorForThrottleCacheStr += L'-';
             errorForThrottleCacheStr += m_imageSize;
 
-            auto symbolCache =
-                StorageManager::GetInstance().GetModWritableConfig(
-                    m_loadedMod->GetModName(), L"SymbolCache", true);
+            auto& storageManager = StorageManager::GetInstance();
+            const bool writePrivilegedTier =
+                !storageManager.IsPortable() &&
+                storageManager.IsCurrentProcessPrivileged();
+            auto symbolCache = storageManager.GetModWritableConfig(
+                m_loadedMod->GetModName(), L"SymbolCache", true,
+                writePrivilegedTier);
             symbolCache->SetString(m_cacheStrKey.c_str(),
                                    errorForThrottleCacheStr.c_str());
             return true;
@@ -2896,6 +2989,7 @@ const WH_URL_CONTENT* LoadedMod::GetUrlContent(
         std::vector<std::string> chunks;
         DWORD downloaded = 0;
         size_t downloadedTotal = 0;
+        constexpr size_t kMaxInMemoryUrlBytes = 64 * 1024 * 1024;
         do {
             if (abortPoller.ShouldAbort()) {
                 VERBOSE(L"Aborting URL content retrieval");
@@ -2908,6 +3002,15 @@ const WH_URL_CONTENT* LoadedMod::GetUrlContent(
 
             if (size == 0) {
                 break;
+            }
+
+            if (!targetFile &&
+                (size > kMaxInMemoryUrlBytes ||
+                 downloadedTotal > kMaxInMemoryUrlBytes - size)) {
+                LOG(L"Aborting URL content retrieval: in-memory limit (%zu "
+                    L"bytes) exceeded",
+                    kMaxInMemoryUrlBytes);
+                return nullptr;
             }
 
             chunk.resize(size);

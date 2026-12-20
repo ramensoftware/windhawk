@@ -4,8 +4,10 @@
 
 pub mod app;
 pub mod data;
+pub mod doctor;
 pub mod mods;
 pub mod parse;
+pub mod preset;
 pub mod render;
 pub mod repo;
 pub mod source;

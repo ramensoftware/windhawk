@@ -19,21 +19,30 @@ class StorageManager {
     std::unique_ptr<PortableSettings> GetModUserConfig(PCWSTR modName,
                                                        PCWSTR userSid,
                                                        PCWSTR section);
-    std::unique_ptr<PortableSettings> GetModWritableConfig(PCWSTR modName,
-                                                           PCWSTR section,
-                                                           bool write);
+    std::unique_ptr<PortableSettings> GetModWritableConfig(
+        PCWSTR modName,
+        PCWSTR section,
+        bool write,
+        bool privilegedTier = false);
     void EnumMods(std::function<void(PCWSTR)> enumCallback);
 
     std::filesystem::path GetModStoragePath(PCWSTR modName);
 
     bool IsPortable();
+    // Returns true when the current process runs at High integrity level or
+    // above (Elevated Admin / SYSTEM), used to isolate privileged symbol caches
+    // from world-writable locations (Trust-Tiered SymbolCache).
+    bool IsCurrentProcessPrivileged();
     std::filesystem::path GetEnginePath(
         USHORT machine = IMAGE_FILE_MACHINE_UNKNOWN);
     std::filesystem::path GetEngineBinariesPath();
     std::filesystem::path GetModsPath(
         USHORT machine = IMAGE_FILE_MACHINE_UNKNOWN);
     std::filesystem::path GetSymbolsPath();
+    std::filesystem::path GetPrivilegedSymbolsPath();
+    std::filesystem::path GetEffectiveSymbolsPath();
     std::filesystem::path GetModsWritablePath();
+    std::filesystem::path GetPrivilegedModsWritablePath();
 
     std::filesystem::path GetEngineAppDataPath();
     // The base registry key (root and subkey) used for settings, or nullopt for

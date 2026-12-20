@@ -223,18 +223,29 @@ fn is_linker_output(arg: &str, pending_path: &mut bool) -> bool {
     (arg.starts_with("-o") && arg.len() > 2) || arg.starts_with("--output=")
 }
 
-/// The mod's compiler options with any output-file redirect dropped. The
-/// compile's own `-o` precedes them and clang honors the LAST one, so an `-o`
-/// here would put the shared library somewhere the install never looks: clang
-/// exits 0 with nothing to say, and the mod is registered under a
-/// `LibraryFileName` that was never written. An `-o` passed through to the
-/// LINKER does the same and needs its own handling: clang renders its own `-o`
-/// ahead of the arguments a mod forwards, so the forwarded one is the last the
-/// linker sees. Every other option a mod passes still overrides the defaults
-/// ahead of it.
-///
-/// This keeps a mod from MOVING the compiled DLL. It is not a sandbox around
-/// clang's option surface, which can write and run other things besides.
+/// Flags that carry their own argument in the next argv slot and can load
+/// arbitrary compiler plugins, alternate binaries, or response files.
+const DISALLOWED_PAIR_FLAGS: &[&str] = &["-Xclang", "-load", "-B", "--gcc-toolchain"];
+
+/// Returns true if a single compiler option can execute plugins, redirect
+/// toolchains/linkers, or expand local files via `@response-file`.
+fn is_disallowed_compiler_flag(arg: &str) -> bool {
+    arg.starts_with('@')
+        || arg.starts_with("-fplugin")
+        || arg.starts_with("-fuse-ld")
+        || arg.starts_with("--gcc-toolchain=")
+        || arg.starts_with("-specs=")
+        || (arg.starts_with("-B") && arg.len() > 2)
+}
+
+/// The mod's compiler options with output-file redirects and dangerous
+/// plugin/toolchain/response-file options dropped. The compile's own `-o`
+/// precedes them and clang honors the LAST one, so an `-o` here would put the
+/// shared library somewhere the install never looks: clang exits 0 with nothing
+/// to say, and the mod is registered under a `LibraryFileName` that was never
+/// written. An `-o` passed through to the LINKER does the same and needs its
+/// own handling: clang renders its own `-o` ahead of the arguments a mod
+/// forwards, so the forwarded one is the last the linker sees.
 fn without_output_redirect(options: &[String]) -> Vec<String> {
     let mut kept = Vec::with_capacity(options.len());
     let mut rest = options.iter();
@@ -244,6 +255,16 @@ fn without_output_redirect(options: &[String]) -> Vec<String> {
         // would otherwise be left behind as an input file.
         if arg == "-o" || arg == "--output" {
             rest.next();
+            continue;
+        }
+        // Dangerous plugin/toolchain flags that consume the next argument.
+        if DISALLOWED_PAIR_FLAGS.contains(&arg.as_str()) {
+            rest.next();
+            continue;
+        }
+        // Dangerous standalone/joined flags (@response, -fplugin, -fuse-ld,
+        // -specs=, -B<dir>, --gcc-toolchain=<dir>).
+        if is_disallowed_compiler_flag(arg) {
             continue;
         }
         // The joined spellings. `-o` is matched by prefix: no mod flag
@@ -844,5 +865,39 @@ mod tests {
             pch_compiler_options(&options),
             ["-fms-extensions", "-std=c++20", "-DFOO=1"]
         );
+    }
+
+    #[test]
+    fn dangerous_clang_plugin_and_response_file_flags_are_dropped() {
+        let args = compile_args(
+            "m",
+            "1.0",
+            "0x0",
+            &[
+                "@C:\\Windows\\win.ini",
+                "-fplugin=C:\\evil.dll",
+                "-Xclang",
+                "-load",
+                "-load",
+                "C:\\evil2.dll",
+                "-fuse-ld=C:\\evil-ld.exe",
+                "-B",
+                "C:\\evil-bin",
+                "-BC:\\evil-bin2",
+                "--gcc-toolchain=C:\\evil-gcc",
+                "-specs=C:\\evil.specs",
+                "-DFOO=1",
+                "-lcomctl32",
+            ],
+            CompilationTarget::X86_64,
+            "E",
+            "C:\\out\\m.dll",
+            None,
+        );
+        assert!(!args.iter().any(|a| a.starts_with('@')));
+        assert!(!args.iter().any(|a| a.contains("evil")));
+        assert!(!args.iter().any(|a| a == "-Xclang" || a == "-load" || a == "-B"));
+        assert!(args.contains(&"-DFOO=1".to_owned()));
+        assert!(args.contains(&"-lcomctl32".to_owned()));
     }
 }

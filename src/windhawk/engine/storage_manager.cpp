@@ -164,9 +164,11 @@ std::unique_ptr<PortableSettings> StorageManager::GetModUserConfig(
 std::unique_ptr<PortableSettings> StorageManager::GetModWritableConfig(
     PCWSTR modName,
     PCWSTR section,
-    bool write) {
+    bool write,
+    bool privilegedTier) {
     if (portableStorage) {
-        auto modsWritablePath = GetModsWritablePath();
+        auto modsWritablePath = privilegedTier ? GetPrivilegedModsWritablePath()
+                                               : GetModsWritablePath();
 
         if (write && !std::filesystem::is_directory(modsWritablePath)) {
             std::error_code ec;
@@ -180,8 +182,10 @@ std::unique_ptr<PortableSettings> StorageManager::GetModWritableConfig(
             modConfigPath.c_str(), section ? section : L"Mod", write);
     } else {
         const auto& registrySettingsPath = std::get<RegistryPath>(settingsPath);
-        std::wstring subKey =
-            registrySettingsPath.subKey + L"\\ModsWritable\\" + modName;
+        std::wstring subKey = registrySettingsPath.subKey +
+                              (privilegedTier ? L"\\ModsWritablePrivileged\\"
+                                              : L"\\ModsWritable\\") +
+                              modName;
         if (section) {
             subKey += L"\\";
             subKey += section;
@@ -213,6 +217,45 @@ std::filesystem::path StorageManager::GetModStoragePath(PCWSTR modName) {
 
 bool StorageManager::IsPortable() {
     return portableStorage;
+}
+
+bool StorageManager::IsCurrentProcessPrivileged() {
+    static const bool kIsPrivileged = []() {
+        wil::unique_handle token;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+            return false;
+        }
+
+        DWORD requiredSize = 0;
+        GetTokenInformation(token.get(), TokenIntegrityLevel, nullptr, 0,
+                            &requiredSize);
+        if (requiredSize == 0 ||
+            GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            return false;
+        }
+
+        std::vector<BYTE> buffer(requiredSize);
+        if (!GetTokenInformation(token.get(), TokenIntegrityLevel,
+                                 buffer.data(), requiredSize, &requiredSize)) {
+            return false;
+        }
+
+        const auto* label =
+            reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buffer.data());
+        if (!label->Label.Sid || !IsValidSid(label->Label.Sid)) {
+            return false;
+        }
+
+        const UCHAR count = *GetSidSubAuthorityCount(label->Label.Sid);
+        if (count == 0) {
+            return false;
+        }
+
+        const DWORD integrityRid =
+            *GetSidSubAuthority(label->Label.Sid, count - 1);
+        return integrityRid >= SECURITY_MANDATORY_HIGH_RID;
+    }();
+    return kIsPrivileged;
 }
 
 std::filesystem::path StorageManager::GetEnginePath(USHORT machine) {
@@ -303,8 +346,24 @@ std::filesystem::path StorageManager::GetSymbolsPath() {
     return appDataPath / L"Symbols";
 }
 
+std::filesystem::path StorageManager::GetPrivilegedSymbolsPath() {
+    return appDataPath / L"SymbolsPrivileged";
+}
+
+std::filesystem::path StorageManager::GetEffectiveSymbolsPath() {
+    if (!portableStorage && IsCurrentProcessPrivileged()) {
+        return GetPrivilegedSymbolsPath();
+    }
+
+    return GetSymbolsPath();
+}
+
 std::filesystem::path StorageManager::GetModsWritablePath() {
     return appDataPath / L"ModsWritable";
+}
+
+std::filesystem::path StorageManager::GetPrivilegedModsWritablePath() {
+    return appDataPath / L"ModsWritablePrivileged";
 }
 
 std::filesystem::path StorageManager::GetEngineAppDataPath() {
