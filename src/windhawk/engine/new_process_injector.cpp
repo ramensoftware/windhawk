@@ -18,6 +18,10 @@ std::atomic<NewProcessInjector*> NewProcessInjector::m_pThis;
 
 namespace {
 
+// From phnt (ntpsapi.h).
+constexpr ULONG kProcessCreateFlagsCreateSuspended = 0x00000200;
+constexpr ULONG kThreadCreateFlagsCreateSuspended = 0x00000001;
+
 HANDLE CreateProcessInitAPCMutex(HANDLE sessionManagerProcess,
                                  DWORD processId,
                                  BOOL initialOwner) {
@@ -114,6 +118,12 @@ NewProcessInjector::NewProcessInjector(HANDLE hSessionManagerProcess)
 
         m_excludePattern += ProcessLists::kGames;
     }
+
+    // Must be last, so that the TLS index isn't leaked if an exception is
+    // thrown above.
+    if (createProcessInternalWHooked && !HookNtCreateUserProcess()) {
+        LOG(L"Failed to hook NtCreateUserProcess");
+    }
 }
 
 NewProcessInjector::~NewProcessInjector() {
@@ -124,6 +134,10 @@ NewProcessInjector::~NewProcessInjector() {
     NewProcessInjector* pThis = this;
     if (!m_pThis.compare_exchange_strong(pThis, nullptr)) {
         LOG(L"compare_exchange_strong() failed, something is very wrong");
+    }
+
+    if (m_suspendedByHookTlsIndex != TLS_OUT_OF_INDEXES) {
+        TlsFree(m_suspendedByHookTlsIndex);
     }
 }
 
@@ -162,6 +176,56 @@ bool NewProcessInjector::HookCreateProcessInternalW(HMODULE hModule) {
 #endif  // WH_HOOKING_ENGINE
 }
 
+// The CreateProcessInternalW hook adds CREATE_SUSPENDED to be able to inject
+// before the new process starts running. Normally, when a process isn't created
+// with CREATE_SUSPENDED, CreateProcessInternalW passes
+// PROCESS_CREATE_FLAGS_CREATE_SUSPENDED to NtCreateUserProcess, and the kernel
+// terminates the new process if its creator is terminated before resuming it.
+// When CREATE_SUSPENDED is used, the flag isn't passed, and the new process
+// stays suspended forever in such case. This hook adds the flag back.
+bool NewProcessInjector::HookNtCreateUserProcess() {
+    HMODULE hNtdll = GetModuleHandle(L"ntdll.dll");
+    if (!hNtdll) {
+        return false;
+    }
+
+    NtCreateUserProcess_t pNtCreateUserProcess =
+        reinterpret_cast<NtCreateUserProcess_t>(
+            GetProcAddress(hNtdll, "NtCreateUserProcess"));
+    if (!pNtCreateUserProcess) {
+        return false;
+    }
+
+    m_suspendedByHookTlsIndex = TlsAlloc();
+    if (m_suspendedByHookTlsIndex == TLS_OUT_OF_INDEXES) {
+        return false;
+    }
+
+#ifdef WH_HOOKING_ENGINE_MINHOOK
+    MH_STATUS status =
+        MH_CreateHook(pNtCreateUserProcess, NtCreateUserProcess_Hook,
+                      reinterpret_cast<void**>(&m_originalNtCreateUserProcess));
+    if (status != MH_OK) {
+        return false;
+    }
+
+    status = MH_QueueEnableHook(pNtCreateUserProcess);
+    if (status != MH_OK) {
+        LOG(L"MH_QueueEnableHook failed with %d", status);
+        MH_RemoveHook(pNtCreateUserProcess);
+        m_originalNtCreateUserProcess = nullptr;
+        return false;
+    }
+
+    return true;
+#elif WH_HOOKING_ENGINE == WH_HOOKING_ENGINE_NONE
+    // For testing without a hooking engine.
+    return false;
+#else
+#error "Unsupported hooking engine"
+#endif  // WH_HOOKING_ENGINE
+}
+
 // static
 BOOL WINAPI NewProcessInjector::CreateProcessInternalW_Hook(
     HANDLE hUserToken,
@@ -181,6 +245,18 @@ BOOL WINAPI NewProcessInjector::CreateProcessInternalW_Hook(
     ++(pThis->m_hookProcCallCounter);
 
     BOOL bRet;
+
+    // CreateProcessInternalW can be called recursively, restore the previous
+    // value when done.
+    DWORD dwTlsIndex = pThis->m_suspendedByHookTlsIndex;
+    LPVOID pPrevSuspendedByHook = nullptr;
+    if (dwTlsIndex != TLS_OUT_OF_INDEXES) {
+        DWORD dwError = GetLastError();
+        pPrevSuspendedByHook = TlsGetValue(dwTlsIndex);
+        SetLastError(dwError);
+        TlsSetValue(dwTlsIndex,
+                    (dwCreationFlags & CREATE_SUSPENDED) ? nullptr : pThis);
+    }
 
     __try {
         DWORD dwNewCreationFlags = dwCreationFlags | CREATE_SUSPENDED;
@@ -209,10 +285,53 @@ BOOL WINAPI NewProcessInjector::CreateProcessInternalW_Hook(
 
         SetLastError(dwError);
     } __finally {
+        if (dwTlsIndex != TLS_OUT_OF_INDEXES) {
+            TlsSetValue(dwTlsIndex, pPrevSuspendedByHook);
+        }
+
         --(pThis->m_hookProcCallCounter);
     }
 
     return bRet;
+}
+
+// static
+NTSTATUS NTAPI
+NewProcessInjector::NtCreateUserProcess_Hook(PHANDLE ProcessHandle,
+                                             PHANDLE ThreadHandle,
+                                             ACCESS_MASK ProcessAccess,
+                                             ACCESS_MASK ThreadAccess,
+                                             PVOID ProcessAttributes,
+                                             PVOID ThreadAttributes,
+                                             ULONG ProcessFlags,
+                                             ULONG ThreadFlags,
+                                             PVOID ProcessParameters,
+                                             PVOID CreateInfo,
+                                             PVOID AttributeList) {
+    NewProcessInjector* pThis = m_pThis;
+
+    ++(pThis->m_hookProcCallCounter);
+
+    NTSTATUS status;
+
+    __try {
+        if (ThreadFlags & kThreadCreateFlagsCreateSuspended) {
+            DWORD dwError = GetLastError();
+            if (TlsGetValue(pThis->m_suspendedByHookTlsIndex)) {
+                ProcessFlags |= kProcessCreateFlagsCreateSuspended;
+            }
+            SetLastError(dwError);
+        }
+
+        status = pThis->m_originalNtCreateUserProcess(
+            ProcessHandle, ThreadHandle, ProcessAccess, ThreadAccess,
+            ProcessAttributes, ThreadAttributes, ProcessFlags, ThreadFlags,
+            ProcessParameters, CreateInfo, AttributeList);
+    } __finally {
+        --(pThis->m_hookProcCallCounter);
+    }
+
+    return status;
 }
 
 void NewProcessInjector::HandleCreatedProcess(
